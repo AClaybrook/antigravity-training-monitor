@@ -17,6 +17,7 @@
             <span class="badge-dot" aria-hidden="true"></span>
             <span id="status-text">Idle</span>
           </span>
+          <span id="gpu-badge" class="chip-gpu hidden"></span>
         </div>
         <div class="header-actions">
           <span id="poll-meta" class="poll-meta" title="Last update"></span>
@@ -32,9 +33,12 @@
         </div>
       </div>
 
+      <div id="filter-row" class="filter-row hidden" role="tablist" aria-label="Filter training runs"></div>
+
       <div id="selector-wrap" class="selector-wrap hidden">
         <select id="run-select" class="run-select" aria-label="Select training run"></select>
         <div id="run-sub" class="run-sub"></div>
+        <div id="pr-row" class="pr-row hidden"></div>
       </div>
     </header>
 
@@ -53,6 +57,7 @@
           <div id="progress-fill" class="progress-fill" style="width: 0%"></div>
         </div>
         <div id="timing-row" class="timing-row hidden"></div>
+        <div id="health-row" class="health-row hidden"></div>
       </section>
 
       <section id="kpi-grid" class="kpi-grid"></section>
@@ -76,7 +81,7 @@
         <div id="secondary-chart" class="chart-box"></div>
       </section>
 
-      <details id="table-drawer" class="drawer">
+      <details id="table-drawer" class="drawer" open>
         <summary class="drawer-sum">Recent Steps <span id="table-count" class="drawer-meta"></span></summary>
         <div class="table-wrap">
           <table id="steps-table" class="steps-table"></table>
@@ -92,7 +97,8 @@
     <section id="empty-state" class="empty-state hidden">
       <div class="empty-title">No training runs detected yet</div>
       <p class="empty-body">
-        Active background task logs for Orbit Wars PPO, Soft-KD, Galcon PPO, or generic Python epoch logs appear here automatically.
+        Live Colab logs (<code>brain/*/scratch/*.log</code>, including 2-on-1 combos), archived <code>outputs/colab_*/colab_log.md</code>,
+        Galcon Gen 6.5, Exoplanet Transit Hunt, AGI-GTOC, Orbit Wars, and workspace <code>metrics.jsonl</code> runs appear here automatically.
       </p>
       <div class="empty-tip">
         <div class="empty-tip-label">Or append to <code>metrics.jsonl</code> in your workspace:</div>

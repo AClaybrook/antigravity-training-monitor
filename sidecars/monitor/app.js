@@ -1,17 +1,21 @@
-/* Training Monitor side-pane UI. Zero external dependencies, theme-synced via /preload.js. */
+/* Training Monitor v2 side-pane UI. Zero external dependencies, theme-synced via /preload.js. */
 (() => {
-  const POLL_MS = 3000;
+  const POLL_LIVE_MS = 5000;
+  const POLL_IDLE_MS = 15000;
   const COLORS = ['var(--c-0)', 'var(--c-1)', 'var(--c-2)', 'var(--c-3)', 'var(--c-4)', 'var(--c-5)'];
+  const CAT_LABELS = { all: 'All', live: 'Live', galcon: 'Galcon', exoplanet: 'Exoplanet', gtoc: 'GTOC', orbit: 'Orbit', other: 'Other' };
   const $ = (id) => document.getElementById(id);
 
   const state = {
     paused: false,
+    filter: 'all',
     selectedRun: '',
     secondaryId: '',
     hiddenSeries: new Set(),
     workspaces: [],
     lastData: null,
     timer: null,
+    pollMs: POLL_LIVE_MS,
   };
 
   const SUN_SVG = '<svg width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" aria-hidden="true"><circle cx="8" cy="8" r="3"/><path d="M8 1.5v1.5M8 13v1.5M1.5 8H3M13 8h1.5M3.4 3.4l1.1 1.1M11.5 11.5l1.1 1.1M12.6 3.4l-1.1 1.1M4.5 11.5l-1.1 1.1"/></svg>';
@@ -98,10 +102,16 @@
     if (!Number.isFinite(v)) return '—';
     if (unit === '%') return `${v.toFixed(1)}%`;
     if (unit === 's') return `${v.toFixed(1)}s`;
-    if (Math.abs(v) >= 100) return v.toFixed(0);
+    if (Math.abs(v) >= 1000) return v.toFixed(0);
+    if (Math.abs(v) >= 100) return v.toFixed(1);
     if (Math.abs(v) >= 10) return v.toFixed(1);
     if (Math.abs(v) >= 0.1) return v.toFixed(3);
     return v.toFixed(4);
+  }
+
+  function fmtX(val, xLabel) {
+    if (xLabel === 'v') return `v${val}`;
+    return String(val);
   }
 
   async function loadWorkspaces() {
@@ -111,7 +121,7 @@
       const res = await Promise.resolve(fn.call(window.sidecar));
       if (Array.isArray(res)) state.workspaces = res.filter((x) => typeof x === 'string');
     } catch {
-      // Ignore if running standalone without window.sidecar
+      // Standalone mode without window.sidecar
     }
   }
 
@@ -120,6 +130,54 @@
     const res = await f(path, { method: 'GET' });
     if (!res.ok) throw new Error(`HTTP ${res.status}`);
     return res.json();
+  }
+
+  function filterRuns(runs) {
+    if (state.filter === 'all') return runs;
+    if (state.filter === 'live') return runs.filter((r) => r.status === 'live');
+    return runs.filter((r) => (r.category || 'other') === state.filter);
+  }
+
+  function renderFilters(runs) {
+    const row = $('filter-row');
+    if (!runs.length) {
+      row.classList.add('hidden');
+      return;
+    }
+    const counts = { all: runs.length, live: runs.filter((r) => r.status === 'live').length };
+    for (const r of runs) {
+      const c = r.category || 'other';
+      counts[c] = (counts[c] || 0) + 1;
+    }
+    const order = ['all', 'live', 'galcon', 'exoplanet', 'gtoc', 'orbit', 'other'];
+    const shown = order.filter((k) => k === 'all' || (counts[k] || 0) > 0);
+    if (shown.length <= 2 && counts.live === 0) {
+      row.classList.add('hidden');
+      return;
+    }
+    if (!shown.includes(state.filter)) state.filter = 'all';
+    row.classList.remove('hidden');
+    row.innerHTML = shown
+      .map((k) => {
+        const active = state.filter === k ? ' active' : '';
+        const liveCls = k === 'live' && counts.live > 0 ? ' filter-live' : '';
+        return `<button type="button" class="filter-pill${active}${liveCls}" data-filter="${k}">${esc(CAT_LABELS[k] || k)} <span class="filter-cnt">${counts[k]}</span></button>`;
+      })
+      .join('');
+    row.querySelectorAll('.filter-pill').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        state.filter = btn.dataset.filter;
+        const filtered = filterRuns(state.lastData?.runs || []);
+        if (filtered.length && !filtered.some((r) => r.id === state.selectedRun)) {
+          state.selectedRun = filtered[0].id;
+          state.hiddenSeries.clear();
+          refresh();
+        } else {
+          renderFilters(state.lastData?.runs || []);
+          renderRunSelector(filtered, state.lastData?.active);
+        }
+      });
+    });
   }
 
   function renderChart(containerEl, chartSpec, hiddenKeys, unitOverride) {
@@ -137,8 +195,8 @@
     }
 
     const W = 420;
-    const H = 176;
-    const pad = { t: 10, r: 10, b: 24, l: 40 };
+    const H = 186;
+    const pad = { t: 12, r: 12, b: 26, l: 46 };
     const pw = W - pad.l - pad.r;
     const ph = H - pad.t - pad.b;
 
@@ -148,8 +206,10 @@
     let maxX = Math.max(...xs);
     if (minX === maxX) { minX -= 1; maxX += 1; }
 
-    let minY = Number.isFinite(chartSpec.y_min) ? chartSpec.y_min : Math.min(...ys);
-    let maxY = Number.isFinite(chartSpec.y_max) ? chartSpec.y_max : Math.max(...ys);
+    const rawMinY = Math.min(...ys);
+    const rawMaxY = Math.max(...ys);
+    let minY = Number.isFinite(chartSpec.y_min) ? chartSpec.y_min : rawMinY;
+    let maxY = Number.isFinite(chartSpec.y_max) ? chartSpec.y_max : rawMaxY;
     if (Number.isFinite(chartSpec.ref_line)) {
       minY = Math.min(minY, chartSpec.ref_line);
       maxY = Math.max(maxY, chartSpec.ref_line);
@@ -160,15 +220,19 @@
       maxY += d;
     } else if (!Number.isFinite(chartSpec.y_min) || !Number.isFinite(chartSpec.y_max)) {
       const span = maxY - minY;
-      if (!Number.isFinite(chartSpec.y_min)) minY = Math.max(0, minY - span * 0.08);
-      if (!Number.isFinite(chartSpec.y_max)) maxY += span * 0.08;
+      if (!Number.isFinite(chartSpec.y_min)) {
+        const paddedMin = minY - span * 0.1;
+        minY = rawMinY >= 0 && (!Number.isFinite(chartSpec.ref_line) || chartSpec.ref_line >= 0) ? Math.max(0, paddedMin) : paddedMin;
+      }
+      if (!Number.isFinite(chartSpec.y_max)) maxY += span * 0.1;
     }
 
     const sx = (x) => pad.l + ((x - minX) / (maxX - minX)) * pw;
     const sy = (y) => pad.t + ph - ((y - minY) / (maxY - minY)) * ph;
     const unit = unitOverride ?? chartSpec.unit ?? '';
+    const xLabel = chartSpec.x_label || 'step';
 
-    const parts = [`<svg class="chart-svg" viewBox="0 0 ${W} ${H}" preserveAspectRatio="none">`];
+    const parts = [`<svg class="chart-svg" viewBox="0 0 ${W} ${H}" preserveAspectRatio="xMidYMid meet">`];
 
     // Gridlines + Y ticks
     const ticks = 4;
@@ -177,35 +241,54 @@
       const val = minY + (maxY - minY) * frac;
       const py = sy(val).toFixed(1);
       parts.push(`<line x1="${pad.l}" y1="${py}" x2="${W - pad.r}" y2="${py}" stroke="var(--tm-border)" stroke-width="1"/>`);
-      parts.push(`<text x="${pad.l - 5}" y="${Number(py) + 3}" text-anchor="end" fill="var(--tm-fg-muted)" font-size="9.5" font-family="var(--tm-mono)">${esc(fmtNum(val, unit))}</text>`);
+      parts.push(`<text x="${pad.l - 6}" y="${Number(py) + 3}" text-anchor="end" fill="var(--tm-fg-muted)" font-size="9.5" font-family="var(--tm-mono)">${esc(fmtNum(val, unit))}</text>`);
     }
 
     // X ticks
     const uniqueX = [...new Set(xs)].sort((a, b) => a - b);
-    const xTicks = uniqueX.length <= 5 ? uniqueX : [uniqueX[0], uniqueX[Math.floor(uniqueX.length / 2)], uniqueX[uniqueX.length - 1]];
+    let xTicks = uniqueX;
+    if (uniqueX.length > 6) {
+      const step = (uniqueX.length - 1) / 4;
+      xTicks = [0, 1, 2, 3, 4].map((i) => uniqueX[Math.round(i * step)]);
+      xTicks = [...new Set(xTicks)];
+    }
     for (const xv of xTicks) {
       const px = sx(xv).toFixed(1);
-      parts.push(`<text x="${px}" y="${H - 6}" text-anchor="middle" fill="var(--tm-fg-muted)" font-size="9.5" font-family="var(--tm-mono)">${xv}</text>`);
+      parts.push(`<text x="${px}" y="${H - 6}" text-anchor="middle" fill="var(--tm-fg-muted)" font-size="9.5" font-family="var(--tm-mono)">${esc(fmtX(xv, xLabel))}</text>`);
     }
 
-    // Optional reference line (e.g. 50%)
+    // Optional reference line
     if (Number.isFinite(chartSpec.ref_line) && chartSpec.ref_line >= minY && chartSpec.ref_line <= maxY) {
       const ry = sy(chartSpec.ref_line).toFixed(1);
-      parts.push(`<line x1="${pad.l}" y1="${ry}" x2="${W - pad.r}" y2="${ry}" stroke="var(--tm-fg-muted)" stroke-opacity="0.45" stroke-width="1" stroke-dasharray="4 4"/>`);
+      parts.push(`<line x1="${pad.l}" y1="${ry}" x2="${W - pad.r}" y2="${ry}" stroke="var(--tm-fg-muted)" stroke-opacity="0.5" stroke-width="1" stroke-dasharray="4 4"/>`);
+      if (chartSpec.ref_label) {
+        parts.push(`<text x="${W - pad.r - 2}" y="${Number(ry) - 3}" text-anchor="end" fill="var(--tm-fg-muted)" font-size="8.5" font-family="var(--tm-mono)">${esc(chartSpec.ref_label)}</text>`);
+      }
+    }
+
+    // Subtle area fill under first bold series
+    const lead = visible.find((s) => s.bold) || visible[0];
+    if (lead && lead.points.length >= 2) {
+      const col = colorMap.get(lead.key) || COLORS[0];
+      const baseY = sy(minY).toFixed(1);
+      const areaD =
+        lead.points.map((p, idx) => `${idx === 0 ? 'M' : 'L'}${sx(p.x).toFixed(1)},${sy(p.y).toFixed(1)}`).join(' ') +
+        ` L${sx(lead.points[lead.points.length - 1].x).toFixed(1)},${baseY} L${sx(lead.points[0].x).toFixed(1)},${baseY} Z`;
+      parts.push(`<path d="${areaD}" fill="${col}" fill-opacity="0.08"/>`);
     }
 
     // Polylines + points
     for (const s of visible) {
       const col = colorMap.get(s.key) || COLORS[0];
       const d = s.points.map((p, idx) => `${idx === 0 ? 'M' : 'L'}${sx(p.x).toFixed(1)},${sy(p.y).toFixed(1)}`).join(' ');
-      parts.push(`<path d="${d}" fill="none" stroke="${col}" stroke-width="${s.bold ? 2.2 : 1.5}" stroke-linejoin="round" stroke-linecap="round" stroke-opacity="${s.bold ? 1 : 0.8}"/>`);
+      parts.push(`<path d="${d}" fill="none" stroke="${col}" stroke-width="${s.bold ? 2.2 : 1.5}" stroke-linejoin="round" stroke-linecap="round" stroke-opacity="${s.bold ? 1 : 0.82}"/>`);
       for (const p of s.points) {
         const cx = sx(p.x).toFixed(1);
         const cy = sy(p.y).toFixed(1);
         if (p.best) {
           parts.push(`<circle cx="${cx}" cy="${cy}" r="5" fill="none" stroke="var(--tm-warning)" stroke-width="1.6"/>`);
           parts.push(`<circle cx="${cx}" cy="${cy}" r="3" fill="${col}"/>`);
-        } else if (s.points.length <= 24) {
+        } else if (s.points.length <= 28) {
           parts.push(`<circle cx="${cx}" cy="${cy}" r="${s.bold ? 2.5 : 1.9}" fill="${col}"/>`);
         }
       }
@@ -256,7 +339,7 @@
         );
       }
       if (!rows.length) return hideTip();
-      const xTitle = `${chartSpec.x_label || 'step'} ${nearestX}${hasBest ? ' · BEST' : ''}`;
+      const xTitle = (xLabel === 'v' ? `Wave v${nearestX}` : `${xLabel} ${nearestX}`) + (hasBest ? ' · BEST' : '');
       tooltip.innerHTML = `<div class="tooltip-title">${esc(xTitle)}</div>${rows.join('')}`;
       tooltip.classList.remove('hidden');
 
@@ -293,6 +376,8 @@
       $('dashboard').classList.add('hidden');
       $('empty-state').classList.remove('hidden');
       $('status-badge').classList.add('hidden');
+      $('gpu-badge').classList.add('hidden');
+      $('pr-row').classList.add('hidden');
       return;
     }
     $('empty-state').classList.add('hidden');
@@ -302,12 +387,33 @@
     badge.className = `badge badge-${run.status === 'live' ? 'live' : run.status === 'done' ? 'done' : 'stale'}`;
     $('status-text').textContent = run.status === 'live' ? 'Live' : run.status === 'done' ? 'Done' : 'Stale';
 
+    const gpuEl = $('gpu-badge');
+    if (run.gpu) {
+      const high = run.gpu === 'G4' || run.gpu === 'A100' || run.gpu === 'H100';
+      gpuEl.className = `chip-gpu${high ? ' chip-gpu-high' : ''}`;
+      gpuEl.textContent = run.gpu;
+    } else {
+      gpuEl.className = 'chip-gpu hidden';
+    }
+
     const metaBits = [run.source, `updated ${fmtDur(run.age_s)} ago`];
     for (const [mk, mv] of Object.entries(run.meta || {})) metaBits.push(`${mk}=${mv}`);
     $('run-sub').innerHTML = metaBits.map((b) => `<span>${esc(b)}</span>`).join('');
 
+    const prRow = $('pr-row');
+    if (run.prs && run.prs.length) {
+      prRow.classList.remove('hidden');
+      const shown = run.prs.slice(-8);
+      prRow.innerHTML =
+        shown
+          .map((u) => `<a class="pr-link" href="${esc(u)}" target="_blank" rel="noopener">PR #${esc(u.split('/').pop())}</a>`)
+          .join('') + (run.prs.length > shown.length ? `<span class="health-pill tone-neutral">+${run.prs.length - shown.length} more</span>` : '');
+    } else {
+      prRow.classList.add('hidden');
+    }
+
     const pct = run.total_steps ? Math.min(100, Math.max(0, (100 * run.step) / run.total_steps)) : 0;
-    const stepText = run.total_steps ? `${run.step_label} ${run.step} / ${run.total_steps} (${pct.toFixed(0)}%)` : `${run.step_label} ${run.step}`;
+    const stepText = run.total_steps ? `${run.step_label} ${run.step.toLocaleString()} / ${run.total_steps.toLocaleString()} (${pct.toFixed(0)}%)` : `${run.step_label} ${run.step.toLocaleString()}`;
     $('step-label').textContent = stepText;
 
     const pnote = $('phase-note');
@@ -335,7 +441,7 @@
     const tRow = $('timing-row');
     const timingParts = [];
     if (Number.isFinite(run.elapsed_s)) timingParts.push(`<span>Elapsed ${esc(fmtDur(run.elapsed_s))}</span>`);
-    if (Number.isFinite(run.sec_per_step)) timingParts.push(`<span>~${run.sec_per_step.toFixed(1)}s / ${esc(run.step_label)}</span>`);
+    if (Number.isFinite(run.sec_per_step)) timingParts.push(`<span>~${fmtDur(run.sec_per_step)} / ${esc(run.step_label)}</span>`);
     if (run.timing?.avg_roll_s && run.timing?.avg_upd_s) {
       const tot = run.timing.avg_roll_s + run.timing.avg_upd_s;
       const rp = Math.round((100 * run.timing.avg_roll_s) / tot);
@@ -348,6 +454,16 @@
       tRow.classList.remove('hidden');
     } else {
       tRow.classList.add('hidden');
+    }
+
+    const hRow = $('health-row');
+    if (run.health && run.health.length) {
+      hRow.classList.remove('hidden');
+      hRow.innerHTML = run.health
+        .map((h) => `<span class="health-pill tone-${esc(h.tone || 'neutral')}">${esc(h.label)}</span>`)
+        .join('');
+    } else {
+      hRow.classList.add('hidden');
     }
 
     $('kpi-grid').innerHTML = (run.kpis || [])
@@ -385,13 +501,13 @@
       const hiddenSec = new Set(
         [...state.hiddenSeries].filter((k) => k.startsWith(`${secScope}:`)).map((k) => k.slice(secScope.length + 1)),
       );
-      renderChart($('secondary-chart'), { ...curSec, x_label: primary?.x_label || 'step' }, hiddenSec);
+      renderChart($('secondary-chart'), { ...curSec, x_label: curSec.x_label || primary?.x_label || 'step' }, hiddenSec);
     }
 
     const tbl = run.table;
     if (tbl?.rows?.length) {
       $('table-drawer').classList.remove('hidden');
-      $('table-count').textContent = `last ${tbl.rows.length}`;
+      $('table-count').textContent = `${tbl.rows.length} rows`;
       $('steps-table').innerHTML =
         `<thead><tr>${tbl.columns.map((c) => `<th>${esc(c)}</th>`).join('')}</tr></thead>` +
         `<tbody>${tbl.rows.map((r) => `<tr>${r.map((cell) => `<td>${esc(cell)}</td>`).join('')}</tr>`).join('')}</tbody>`;
@@ -411,16 +527,27 @@
     }
     wrap.classList.remove('hidden');
     const sel = $('run-select');
-    const activeId = active?.id || runs[0].id;
+    const activeId = (active && runs.some((r) => r.id === active.id)) ? active.id : runs[0].id;
     state.selectedRun = activeId;
     sel.innerHTML = runs
       .map((r) => {
         const tag = r.status === 'live' ? 'LIVE' : r.status === 'done' ? 'DONE' : 'IDLE';
+        const gpu = r.gpu ? ` ${r.gpu}` : '';
         const prog = r.total_steps ? `${r.step}/${r.total_steps}` : `${r.step_label} ${r.step}`;
         const hl = r.headline ? ` · ${r.headline}` : '';
-        return `<option value="${esc(r.id)}"${r.id === activeId ? ' selected' : ''}>[${tag}] ${esc(r.title)} (${esc(prog)}${esc(hl)})</option>`;
+        return `<option value="${esc(r.id)}"${r.id === activeId ? ' selected' : ''}>[${tag}${gpu}] ${esc(r.title)} (${esc(prog)}${esc(hl)})</option>`;
       })
       .join('');
+  }
+
+  function schedulePoll(hasLive) {
+    const targetMs = hasLive ? POLL_LIVE_MS : POLL_IDLE_MS;
+    if (state.timer && state.pollMs === targetMs) return;
+    state.pollMs = targetMs;
+    if (state.timer) clearInterval(state.timer);
+    state.timer = setInterval(() => {
+      if (!state.paused && !document.hidden) refresh();
+    }, targetMs);
   }
 
   async function refresh() {
@@ -436,20 +563,17 @@
       } else {
         $('error-banner').classList.add('hidden');
       }
-      renderRunSelector(data.runs || [], data.active);
-      renderActive(data.active);
+      const allRuns = data.runs || [];
+      renderFilters(allRuns);
+      const filtered = filterRuns(allRuns);
+      renderRunSelector(filtered, data.active);
+      renderActive(filtered.length ? data.active : null);
       $('poll-meta').textContent = new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', second: '2-digit' });
+      schedulePoll(allRuns.some((r) => r.status === 'live'));
     } catch (err) {
       $('error-banner').textContent = `Monitor poll error: ${err?.message || err}`;
       $('error-banner').classList.remove('hidden');
     }
-  }
-
-  function schedulePoll() {
-    if (state.timer) clearInterval(state.timer);
-    state.timer = setInterval(() => {
-      if (!state.paused && !document.hidden) refresh();
-    }, POLL_MS);
   }
 
   $('run-select').addEventListener('change', (ev) => {
@@ -485,6 +609,5 @@
   (async () => {
     await loadWorkspaces();
     await refresh();
-    schedulePoll();
   })();
 })();

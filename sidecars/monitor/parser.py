@@ -20,9 +20,9 @@ from typing import Any, Callable, Dict, List, Optional, Tuple
 from urllib.parse import parse_qs, unquote, urlparse
 
 
-HEAD_BYTES = 32 * 1024
-TAIL_BYTES = 4 * 1024 * 1024
-LIVE_THRESHOLD_S = 300.0
+HEAD_BYTES = 64 * 1024
+TAIL_BYTES = 2 * 1024 * 1024
+LIVE_THRESHOLD_S = 600.0
 SKIP_DIRS = {
     ".git",
     ".venv",
@@ -34,10 +34,117 @@ SKIP_DIRS = {
     "build",
     "dist",
     ".mypy_cache",
+    "checkpoints",
+    "data",
+    "cache",
+    "results",
+    "docs",
 }
+
+ANSI_RE = re.compile(r"\x1b\[[0-9;?]*[ -/]*[@-~]")
+PR_URL_RE = re.compile(r"https://github\.com/[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+/pull/\d+")
+CLEANUP_RE = re.compile(r"Cleanup starting \(rc=(\d+),\s*succeeded=(\d+),\s*elapsed=(\d+)s\)")
 EVAL_PAIR_RE = re.compile(r"([A-Za-z0-9_.-]+)=([+-]?[0-9]+(?:\.[0-9]+)?)%")
 
-# Orbit Wars League PPO
+# Combo multi-repo runner markers (colab_combo_nb.py)
+COMBO_LAUNCH_RE = re.compile(r"\[combo\]\s+Launching\s+(?:\(sequential\)\s+)?([A-Za-z0-9_-]+)\s*->")
+COMBO_DONE_RE = re.compile(r"\[combo\]\s+Finished\s+([A-Za-z0-9_-]+)\s+\(exit=(\d+),\s*elapsed=([0-9.]+)m\)")
+COMBO_HB_RE = re.compile(r"\[combo:hb\]\s+(.+)$")
+
+# Galcon Gen 6 / 6.5 Multi-Wave Colab (galcon/gen6_train.py + notebooks/train_gen6_colab.ipynb)
+G6_WAVE_RE = re.compile(
+    r"={5,}\s*WAVE\s+v(\d+)\s+\((\d+)/(\d+)\)\s*\|\s*elapsed=([0-9.]+)h/([0-9.]+)h\s*"
+    r"\|\s*work=([0-9.]+)/([0-9.]+)\s*\|\s*PR gate=([0-9.]+)/([0-9.]+)"
+)
+G6_COLLECT_RE = re.compile(
+    r"\[gen6 collect\]\s+(\d+)g\s+\(oracle\s+(\d+)-(\d+)-(\d+)\s+([0-9.]+)%"
+    r"(?:,\s*win_only=(True|False))?\)\s*->\s*([\d,]+)\s+samples.*?in\s+([0-9.]+)s"
+)
+G6_BC_EP_RE = re.compile(
+    r"\[(main|open)\s+ep\s+(\d+)/(\d+)\]\s+tr=([0-9.]+)\s+\(tgt=([0-9.]+)\s+sel=([0-9.]+)\s+wdl=([0-9.]+)"
+    r"(?:\s+kl=([0-9.]+))?\)\s+val=([0-9.]+)(?:\s+val_pol=([0-9.]+))?\s+tgt_acc=\s*([0-9.]+)%"
+)
+G6_EI_GATE_RE = re.compile(
+    r"\[ei gate\]\s+(ACCEPTED|REJECTED)\s+EI\s+\(([0-9.]+)%\s*(?:vs|<)\s*ref\s+([0-9.]+)%"
+)
+G6_PPO_INIT_RE = re.compile(
+    r"\[gen6 ppo\s+0/(\d+)\]\s+device=(\S+)\s+open_lr_scale=([0-9.]+).*?"
+    r"(?:eval_sb=(\d+)\s*\|\s*)?INIT greedy_eval=(\d+)-(\d+)-(\d+)\s+\(([0-9.]+)%\)"
+)
+G6_PPO_ITER_RE = re.compile(
+    r"\[gen6 ppo\s+(\d+)/(\d+)\]\s+roll=\s*(\d+)-\s*(\d+)-\s*(\d+)\s+\(ext=\s*([0-9.]+)%\)\s+"
+    r"snd=\s*([0-9.]+)\s+rdr=\s*([0-9.]+)\s*\|\s*"
+    r"main\(kl=([0-9.]+),cl=([0-9.]+),kl_c=([0-9.]+),lr=([0-9eE.+-]+)\)\s+"
+    r"open\(kl=([0-9.]+)\)\s*\|\s*eval=(\d+)-(\d+)-(\d+)\s+\(([0-9.]+)%\)"
+    r"(.*?)(?:\s+\(([0-9.]+)s\))?$"
+)
+G6_EVAL_ROW_RE = re.compile(
+    r"^\|\s*`(pure_26r_40k|pure_26r_50k|pure_26nr_40k|pure_16r_40k|search_26r_40k|search_26r_50k)`\s*"
+    r"\|\s*\*\*([0-9.]+)\s*±\s*([0-9.]+)\*\*\s*\|\s*#(\d+)/(\d+)\s*\|\s*(\d+-\d+-\d+)\s+\(([0-9.]+)%\)"
+)
+G6_WAVE_EVAL_HDR_RE = re.compile(r"===\s*Wave\s+v(\d+)\s+Held-Out Results\s+\(([0-9.]+)\s*min\)\s*===")
+G6_NOOP_RE = re.compile(r"\[eval\]\s+Skipping redundant.*for v(\d+).*?([0-9.]+)\s*min\)")
+G6_PROMO_RE = re.compile(
+    r"\*\*\*\s*ADVANCED WORK CHAMPION v(\d+)\s+\([^:]+:\s*pure=([0-9.]+),\s*search=([0-9.]+)\)\s*\*\*\*"
+)
+G6_GATE_KEEP_RE = re.compile(
+    r"\[gate\]\s+Wave\s+v(\d+)\s+kept prior work champion\s+\(pure=([0-9.]+)\s+vs\s+([0-9.]+),\s*"
+    r"search=([0-9.]+)\s+vs\s+([0-9.]+),\s*nr=([0-9.]+),\s*s16=([0-9.]+)\)"
+)
+G6_HEALTH_RE = re.compile(
+    r"-\s*\*\*Health flags:\*\*\s*`opening_hole=(True|False)`\s*"
+    r"\(`wn t40 prod_d=([+-]?[0-9.]+)`,\s*`wo t30=([+-]?[0-9.]+)`\),\s*"
+    r"`midgame_passive=(True|False)`.*?`eval_overfit=(True|False)`,\s*"
+    r"`s16_dip=(True|False)`.*?`stagnation=(\d+)`"
+)
+G6_STEER_RE = re.compile(r"-\s*\*\*Auto-steer decisions:\*\*\s*(.+)")
+G6_SUMMARY_ROW_RE = re.compile(
+    r"^v(\d+)\s+\[(PR_OPEN|WORK_UP|rejected|noop\w*)\s*\]\s*\|\s*"
+    r"pure26=\s*([0-9.]+)\s+\(40k:([0-9.]+)\s+50k:([0-9.]+)\)\s*\|\s*"
+    r"search26=\s*([0-9.]+)\s*\|\s*nr26=\s*([0-9.]+)\s*\|\s*s16=\s*([0-9.]+)"
+)
+G6_END_RE = re.compile(
+    r"===\s*Gen 6(?:\.5)? Multi-Wave Summary|\[cap\]\s+Completed\s+\d+/\d+\s+waves|"
+    r"\[cap\]\s+Reached\s+[0-9.]+h|\[dials\]\s+pause_after_wave=true"
+)
+G6_CONFIG_RE = re.compile(r"Workers=(\d+)\s*\|\s*Device=(\S+)\s*\|\s*Batch=(\d+)\s*\|\s*Waves=(\d+)")
+
+# AGI-GTOC Multi-Wave GPU Search (gtocx)
+GTOC_WAVE_RE = re.compile(
+    r"STARTING WAVE\s+v([\d.]+)/(\d+)\s*\((?:next publish slot v\d+,\s*)?seed=(\d+),\s*elapsed=([0-9.]+)h"
+)
+GTOC_CONTROL_RE = re.compile(r"CONTROL=([0-9.]+)")
+GTOC_GATE_RE = re.compile(r"\[WAVE\s+(\d+)\s+GATE\]\s+(\d+)\s+candidate\(s\)\s+passed")
+GTOC_PROMO_RE = re.compile(
+    r"PROMOTED\s+\[([^\]]+)\]\s+(\S+)\s*\|\s*J300=([0-9.]+)\s*\(([+-][0-9.]+)\s+vs\s+bar\s+([0-9.]+)\)"
+    r"(?:\s+J500=([0-9.]+)\(([+-][0-9.]+)\))?"
+)
+GTOC_PARTNER_RE = re.compile(r"Selected M-2 stacking partner\(s\):.*?\(J300=([0-9.]+)\)")
+GTOC_TABLE_ROW_RE = re.compile(
+    r"^\s*(?:(\d+)\s+(\S+)\s+)?([A-Z0-9][A-Z0-9_]{6,})\s+([0-9.]{6,8})\s+([+-][0-9.]+)\s+"
+    r"([0-9.]{6,8}|-)\s+([+-][0-9.]+|-)\s+(\d+)\s+([0-9.]+)\s+([0-9.]+)"
+)
+GTOC_VERIFIED_RE = re.compile(r"\[VERIFIED\s+#\s*(\d+)\s+([^\]]+)\]\s+dv=([0-9.]+)")
+GTOC_BAR_RE = re.compile(r"Final J300 bar:\s*(.+)")
+GTOC_DONE_RE = re.compile(
+    r"\[WAVE CAP\]\s+Completed\s+(\d+)/(\d+)|===\s*Wave v[\d.]+\s+Overnight Session Summary|"
+    r"\[CREDIT CAP\]\s+Elapsed"
+)
+
+# Exoplanet GPU Transit Hunt (exoplanet-candidate)
+EXO_SHARD_RE = re.compile(
+    r"^===\s*\[(\d+)/(\d+)\]\s+(\S+)(?:\s*\(elapsed\s+([0-9.]+)\s*h(?:,\s*free disk\s+([0-9.]+)\s*GiB)?\))?",
+    re.MULTILINE,
+)
+EXO_STAR_RE = re.compile(
+    r"^\[(\d+)/(\d+)\]\s+TIC\s+(\d+)\s+(\d+)s\s+P=([0-9.]+)\s+SDE=([0-9.]+)\s+SNR=([0-9.]+)\s+flags=(.*)$",
+    re.MULTILINE,
+)
+EXO_CPU_RE = re.compile(r"CPU threads:\s*(\d+)")
+EXO_FIN_RE = re.compile(r"Session finished in\s+([0-9.]+)\s+min(?:\s*\|\s*Disk free:\s*([0-9.]+)\s*/\s*([0-9.]+)\s*GiB)?")
+EXO_DONE_RE = re.compile(r"Session finished in\s+[0-9.]+\s+min|All \d+ shard\(s\) completed|Completed all \d+ shard|Total combo wall time:")
+
+# Legacy: Orbit Wars League PPO
 OW_PPO_HDR_RE = re.compile(
     r"\[RL-League-PPO\]\s+Loaded\s+(\S+)(?:.*?\|\s*dev=(\S+))?(?:.*?\|\s*iters=(\d+))?"
     r"(?:.*?workers=(\d+))?(?:.*?lr=([0-9eE.+-]+))?"
@@ -55,7 +162,7 @@ OW_PPO_ITER_RE = re.compile(
 )
 OW_PPO_DONE_RE = re.compile(r"\[RL-League-PPO\]\s+Saved best ->")
 
-# Orbit Wars Soft-KD / 4M Ensemble
+# Legacy: Orbit Wars Soft-KD / 4M Ensemble
 SKD_ENS_RE = re.compile(r"\[Ensemble4M\]\s+Device=(\S+)")
 SKD_PHASE_RE = re.compile(r"\[(Ensemble4M|SoftKD)\s+(Collect|Label)\]\s+(.+)")
 SKD_HDR_RE = re.compile(
@@ -71,7 +178,7 @@ SKD_EP_RE = re.compile(
 SKD_EVAL_RE = re.compile(r"\[Ensemble4M Eval\((\d+)g\)\]\s+(.+)")
 SKD_DONE_RE = re.compile(r"\[SoftKD Train\]\s+Saved best")
 
-# Galcon PPO / Supervised
+# Legacy: Galcon Gen4 PPO / Supervised
 GALCON_PPO_HDR_RE = re.compile(
     r"\[(Galcon[^\]]*PPO[^\]]*)\]\s+Start\s+(\d+)g[^=]*=\s*([0-9.]+)%(?:\s*\(pool=(\d+)\))?"
 )
@@ -96,6 +203,10 @@ GEN_STEP_RE = re.compile(
 )
 GEN_KV_RE = re.compile(r"\b([A-Za-z][A-Za-z0-9_./-]{0,24})\s*=\s*([+-]?\d+(?:\.\d+)?)(%?)")
 
+# Process-wide file parse cache keyed by (resolved_path, mtime_ns, size)
+_FILE_PARSE_CACHE_LOCK = threading.Lock()
+_FILE_PARSE_CACHE: Dict[str, Tuple[int, int, List[Dict[str, Any]]]] = {}
+
 
 def _read_text_bounded(path: Path) -> str:
     """Read small files completely or head+tail slices for large logs."""
@@ -110,6 +221,47 @@ def _read_text_bounded(path: Path) -> str:
     if nl != -1:
         tail = tail[nl + 1 :]
     return head.decode("utf-8", errors="replace") + "\n...\n" + tail.decode("utf-8", errors="replace")
+
+
+def _extract_colab_md_outputs(text: str) -> str:
+    """Strip Python source code blocks from colab_log.md, keeping only Output blocks and session headers."""
+    out: List[str] = []
+    in_py = False
+    for raw in text.splitlines():
+        s = raw.strip()
+        if s == "...":
+            in_py = False  # reset fence state across head/tail splice boundary
+            continue
+        if in_py:
+            if s == "```":
+                in_py = False
+            continue
+        if s.startswith("```python") or s.startswith("```bash"):
+            in_py = True
+            continue
+        if s in ("```", "**Output**:") or s.startswith("### Execution ("):
+            continue
+        out.append(raw)
+    return "\n".join(out)
+
+
+def _detect_gpu_short(text: str) -> str:
+    if "Blackwell" in text or "RTX PRO 6000" in text or "gpu-g4-" in text:
+        return "G4"
+    if "H100" in text or "gpu-h100-" in text:
+        return "H100"
+    if "A100" in text or "gpu-a100-" in text:
+        return "A100"
+    if "NVIDIA L4" in text or "gpu-l4-" in text:
+        return "L4"
+    if "Tesla T4" in text or "gpu-t4-" in text:
+        return "T4"
+    return ""
+
+
+def _extract_prs(text: str) -> List[str]:
+    seen = set(PR_URL_RE.findall(text))
+    return sorted(seen, key=lambda u: int(u.rsplit("/", 1)[-1]))
 
 
 def _parse_pct_pairs(fragment: str) -> OrderedDict[str, float]:
@@ -143,10 +295,24 @@ def _clean_workspace_paths(raw_list: List[str]) -> List[Path]:
     return roots
 
 
+def _run_stem_key(path: Path) -> Optional[str]:
+    """Derive a canonical job+timestamp key so live scratch .log deduplicates archived colab_log.md."""
+    if path.name == "colab_log.md":
+        parent = path.parent.name
+        if parent.startswith("colab_"):
+            return parent[6:]
+        return parent
+    m = re.match(r"^(.+_\d{8}_\d{6})\.log$", path.name)
+    if m:
+        return m.group(1)
+    return None
+
+
 def _discover_sources(app_data: Path, workspace_paths: List[Path], max_age_days: int) -> List[Tuple[Path, str]]:
-    """Return candidate (path, source_label) pairs within max_age_days."""
+    """Return candidate (path, source_label) pairs within max_age_days, deduplicating scratch vs archive logs."""
     cutoff = time.time() - max(1, max_age_days) * 86400.0
     found: Dict[str, Tuple[Path, str]] = {}
+    live_stems: set[str] = set()
 
     brain_roots: List[Path] = []
     primary_brain = app_data / "brain"
@@ -158,26 +324,60 @@ def _discover_sources(app_data: Path, workspace_paths: List[Path], max_age_days:
             if p.is_dir():
                 brain_roots.append(p)
 
+    # 1. Live Colab job logs in brain/*/scratch/*.log + background task logs + scratch metrics.jsonl
     for broot in brain_roots:
-        for pat in ("*/.system_generated/tasks/*.log", "*/scratch/*metrics*.jsonl"):
+        for pat in (
+            "*/scratch/*.log",
+            "*/.system_generated/tasks/*.log",
+            "*/scratch/*metrics*.jsonl",
+        ):
             for m in glob.glob(str(broot / pat)):
                 p = Path(m)
+                if p.name in ("coordinator.log",):
+                    continue
                 try:
                     st = p.stat()
                 except OSError:
                     continue
                 if st.st_mtime >= cutoff and st.st_size > 0:
                     conv_id = p.parts[len(broot.parts)] if len(p.parts) > len(broot.parts) else ""
-                    label = f"{p.name}" + (f" ({conv_id[:8]})" if conv_id else "")
+                    if p.parent.name == "scratch":
+                        label = f"colab/{p.name}"
+                        stem = _run_stem_key(p)
+                        if stem:
+                            live_stems.add(stem)
+                    else:
+                        label = f"{p.name}" + (f" ({conv_id[:8]})" if conv_id else "")
                     found[str(p.resolve())] = (p, label)
 
+    # 2. Fast targeted scan of workspace outputs/colab_*/colab_log.md + shallow metrics.jsonl
     jsonl_names = {"metrics.jsonl", "train_metrics.jsonl"}
     ws_count = 0
     for wroot in workspace_paths:
+        # Targeted glob for Colab archive logs at depth 1 or 2 (avoids slow deep os.walk over multi-repo roots)
+        for pat in ("outputs/colab_*/colab_log.md", "*/outputs/colab_*/colab_log.md"):
+            for m in glob.glob(str(wroot / pat)):
+                p = Path(m)
+                stem = _run_stem_key(p)
+                if stem and stem in live_stems:
+                    continue
+                try:
+                    st = p.stat()
+                except OSError:
+                    continue
+                if st.st_mtime >= cutoff and st.st_size > 0:
+                    found[str(p.resolve())] = (p, f"{p.parents[2].name}/{p.parent.name}")
+                    ws_count += 1
+                    if ws_count >= 80:
+                        break
+            if ws_count >= 80:
+                break
+
+        # Shallow walk (depth <= 2) for workspace metrics.jsonl files
         for cur, dirs, files in os.walk(wroot):
             rel_depth = len(Path(cur).relative_to(wroot).parts) if cur != str(wroot) else 0
             dirs[:] = [d for d in dirs if d not in SKIP_DIRS and not d.startswith(".")]
-            if rel_depth >= 3:
+            if rel_depth >= 2:
                 dirs[:] = []
             for fname in files:
                 if fname in jsonl_names or fname.endswith(".metrics.jsonl"):
@@ -190,9 +390,9 @@ def _discover_sources(app_data: Path, workspace_paths: List[Path], max_age_days:
                         rel = str(p.relative_to(wroot))
                         found[str(p.resolve())] = (p, f"{wroot.name}/{rel}")
                         ws_count += 1
-                        if ws_count >= 50:
+                        if ws_count >= 80:
                             break
-            if ws_count >= 50:
+            if ws_count >= 80:
                 break
     return list(found.values())
 
@@ -236,6 +436,1197 @@ def _fmt_num(val: Optional[float], digits: int = 3) -> str:
 
 def _make_series(key: str, label: str, points: List[Dict[str, Any]], bold: bool = False) -> Dict[str, Any]:
     return {"key": key, "label": label, "bold": bold, "points": points}
+
+
+def _avg_timing(rows: List[Dict[str, Any]]) -> Optional[Dict[str, float]]:
+    rolls = [r["roll_s"] for r in rows if r.get("roll_s") is not None]
+    upds = [r["upd_s"] for r in rows if r.get("upd_s") is not None]
+    if not rolls and not upds:
+        return None
+    out: Dict[str, float] = {}
+    if rolls:
+        out["last_roll_s"] = rolls[-1]
+        out["avg_roll_s"] = statistics.mean(rolls[-5:])
+    if upds:
+        out["last_upd_s"] = upds[-1]
+        out["avg_upd_s"] = statistics.mean(upds[-5:])
+    return out
+
+
+# ---------------------------------------------------------------------------
+# First-Class 2026 Parsers: Galcon Gen 6.5, AGI-GTOC, Exoplanet Transit Hunt
+# ---------------------------------------------------------------------------
+
+
+def _parse_galcon_gen6(text: str, path: Path, label: str, mtime: float) -> Optional[Dict[str, Any]]:
+    has_sig = bool(G6_WAVE_RE.search(text) or G6_PPO_INIT_RE.search(text) or G6_PPO_ITER_RE.search(text))
+    if not has_sig:
+        return None
+
+    gpu = _detect_gpu_short(text)
+    scoped_prs = re.findall(r"\[pr\]\s+Opened Draft PR\s*->\s*(https://github\.com/\S+/pull/\d+)", text)
+    prs = sorted(set(scoped_prs), key=lambda u: int(u.rsplit("/", 1)[-1])) if scoped_prs else [u for u in _extract_prs(text) if "/galcon/" in u.lower()]
+    cfg_m = G6_CONFIG_RE.search(text)
+    workers = cfg_m.group(1) if cfg_m else None
+    batch = cfg_m.group(3) if cfg_m else None
+
+    waves: List[Dict[str, Any]] = []
+    cur_w: Optional[Dict[str, Any]] = None
+    ppo_iters: List[Dict[str, Any]] = []
+    cur_ppo_is_nr = False
+    cur_ppo_wave_v = 0
+    cur_ppo_init_eval: Optional[float] = None
+    cur_ppo_total = 10
+    cur_phase = "Initializing"
+    init_pure: Optional[float] = None
+    init_search: Optional[float] = None
+    max_hours: Optional[float] = None
+    max_waves: Optional[int] = None
+    global_ppo_idx = 0
+    ei_attempts = 0
+    ei_accepts = 0
+    latest_health: Optional[Dict[str, Any]] = None
+    latest_steer: Optional[str] = None
+    in_eval_table = False
+
+    def _ensure_wave(wv: int, idx: int, tot: int) -> Dict[str, Any]:
+        nonlocal cur_w
+        w: Dict[str, Any] = {
+            "wave_v": wv,
+            "idx": idx,
+            "total": tot,
+            "elapsed_h": 0.0,
+            "ei": "—",
+            "oracle_wr": None,
+            "ppo_init": None,
+            "ppo_best": None,
+            "ppo_iters": 0,
+            "ppo_total": cur_ppo_total,
+            "evals": {},
+            "pure_avg": None,
+            "search_avg": None,
+            "nr_elo": None,
+            "s16_elo": None,
+            "status": "running",
+            "duration_min": None,
+            "wn_t40": None,
+            "wo_t30": None,
+            "pr": "",
+        }
+        waves.append(w)
+        cur_w = w
+        return w
+
+    for raw in text.splitlines():
+        ln = raw.strip()
+        if not ln:
+            continue
+
+        m_w = G6_WAVE_RE.search(ln)
+        if m_w:
+            wv, idx, tot = int(m_w.group(1)), int(m_w.group(2)), int(m_w.group(3))
+            el_h, cap_h = float(m_w.group(4)), float(m_w.group(5))
+            wp, ws = float(m_w.group(6)), float(m_w.group(7))
+            if init_pure is None:
+                init_pure, init_search = wp, ws
+            max_hours = cap_h
+            max_waves = tot
+            w = _ensure_wave(wv, idx, tot)
+            w["elapsed_h"] = el_h
+            cur_ppo_wave_v = wv
+            cur_phase = f"Wave v{wv} ({idx}/{tot}) · Starting"
+            in_eval_table = False
+            continue
+
+        m_col = G6_COLLECT_RE.search(ln)
+        if m_col:
+            ei_attempts += 1
+            if cur_w is not None:
+                cur_w["oracle_wr"] = float(m_col.group(5))
+                cur_phase = f"Wave v{cur_w['wave_v']} · EI BC ({m_col.group(1)}g, oracle {m_col.group(5)}%)"
+            continue
+
+        m_bc = G6_BC_EP_RE.search(ln)
+        if m_bc and cur_w is not None:
+            cur_phase = f"Wave v{cur_w['wave_v']} · EI {m_bc.group(1)} ep {m_bc.group(2)}/{m_bc.group(3)}"
+            continue
+
+        m_eg = G6_EI_GATE_RE.search(ln)
+        if m_eg:
+            acc = m_eg.group(1) == "ACCEPTED"
+            if acc:
+                ei_accepts += 1
+            if cur_w is not None:
+                cur_w["ei"] = f"{'ACC' if acc else 'REJ'} {float(m_eg.group(2)):.1f}%"
+                cur_phase = f"Wave v{cur_w['wave_v']} · EI {m_eg.group(1).lower()} ({m_eg.group(2)}% vs {m_eg.group(3)}%)"
+            continue
+
+        m_pi = G6_PPO_INIT_RE.search(ln)
+        if m_pi:
+            cur_ppo_total = int(m_pi.group(1))
+            open_ls = float(m_pi.group(3))
+            init_pct = float(m_pi.group(8))
+            cur_ppo_is_nr = (open_ls == 0.0) and ("wopt:" in ln and "opt26:" not in ln)
+            if not cur_ppo_is_nr:
+                cur_ppo_init_eval = init_pct
+                if cur_w is not None:
+                    cur_w["ppo_init"] = init_pct
+                    cur_w["ppo_best"] = init_pct
+                    cur_w["ppo_total"] = cur_ppo_total
+                    cur_phase = f"Wave v{cur_w['wave_v']} · PPO 0/{cur_ppo_total} (init {init_pct:.1f}%)"
+            else:
+                if cur_w is not None:
+                    cur_phase = f"Wave v{cur_w['wave_v']} · Redir-OFF PPO 0/{cur_ppo_total}"
+            continue
+
+        m_it = G6_PPO_ITER_RE.search(ln)
+        if m_it:
+            it_n, it_tot = int(m_it.group(1)), int(m_it.group(2))
+            ext_pct = float(m_it.group(6))
+            kl = float(m_it.group(9))
+            clip = float(m_it.group(10))
+            kl_c = float(m_it.group(11))
+            lr_s = m_it.group(12)
+            open_kl = float(m_it.group(13))
+            eval_pct = float(m_it.group(17))
+            tail_frag = m_it.group(18) or ""
+            is_best = "*BEST*" in tail_frag
+            dt_s = float(m_it.group(19)) if m_it.group(19) else None
+            if not cur_ppo_is_nr:
+                global_ppo_idx += 1
+                row = {
+                    "g_idx": global_ppo_idx,
+                    "wave_v": cur_ppo_wave_v,
+                    "iter": it_n,
+                    "total_iters": it_tot,
+                    "ext_pct": ext_pct,
+                    "eval_pct": eval_pct,
+                    "kl": kl,
+                    "open_kl": open_kl,
+                    "clip": clip,
+                    "kl_c": kl_c,
+                    "lr": lr_s,
+                    "is_best": is_best,
+                    "dt_s": dt_s,
+                }
+                ppo_iters.append(row)
+                if cur_w is not None:
+                    cur_w["ppo_iters"] = it_n
+                    cur_w["ppo_total"] = it_tot
+                    if cur_w["ppo_best"] is None or eval_pct > cur_w["ppo_best"]:
+                        cur_w["ppo_best"] = eval_pct
+                    cur_phase = f"Wave v{cur_w['wave_v']} · PPO iter {it_n}/{it_tot} (eval {eval_pct:.1f}%)"
+            else:
+                if cur_w is not None:
+                    cur_phase = f"Wave v{cur_w['wave_v']} · Redir-OFF PPO {it_n}/{it_tot} ({eval_pct:.1f}%)"
+            continue
+
+        m_eh = G6_WAVE_EVAL_HDR_RE.search(ln)
+        if m_eh:
+            wv = int(m_eh.group(1))
+            if cur_w is not None and cur_w["wave_v"] == wv:
+                cur_w["duration_min"] = float(m_eh.group(2))
+                cur_phase = f"Wave v{wv} · Held-Out Eval Complete ({m_eh.group(2)}m)"
+            in_eval_table = True
+            continue
+
+        if in_eval_table:
+            m_er = G6_EVAL_ROW_RE.match(ln)
+            if m_er and cur_w is not None:
+                suite = m_er.group(1)
+                elo = float(m_er.group(2))
+                cur_w["evals"][suite] = elo
+                ev = cur_w["evals"]
+                if "pure_26r_40k" in ev and "pure_26r_50k" in ev:
+                    cur_w["pure_avg"] = round(0.5 * (ev["pure_26r_40k"] + ev["pure_26r_50k"]), 1)
+                if "search_26r_40k" in ev and "search_26r_50k" in ev:
+                    cur_w["search_avg"] = round(0.5 * (ev["search_26r_40k"] + ev["search_26r_50k"]), 1)
+                if "pure_26nr_40k" in ev:
+                    cur_w["nr_elo"] = ev["pure_26nr_40k"]
+                if "pure_16r_40k" in ev:
+                    cur_w["s16_elo"] = ev["pure_16r_40k"]
+                continue
+
+        m_no = G6_NOOP_RE.search(ln)
+        if m_no and cur_w is not None:
+            cur_w["status"] = "noop"
+            cur_w["duration_min"] = float(m_no.group(2))
+            prev_eval = next((w for w in reversed(waves[:-1]) if w["pure_avg"] is not None), None)
+            if prev_eval:
+                for fk in ("pure_avg", "search_avg", "nr_elo", "s16_elo"):
+                    cur_w[fk] = prev_eval[fk]
+                cur_w["evals"] = dict(prev_eval["evals"])
+            cur_phase = f"Wave v{cur_w['wave_v']} · noop skip ({m_no.group(2)}m)"
+            in_eval_table = False
+            continue
+
+        m_pr_adv = G6_PROMO_RE.search(ln)
+        if m_pr_adv and cur_w is not None:
+            cur_w["status"] = "WORK_UP"
+            cur_w["pure_avg"] = float(m_pr_adv.group(2))
+            cur_w["search_avg"] = float(m_pr_adv.group(3))
+            in_eval_table = False
+            continue
+
+        m_gk = G6_GATE_KEEP_RE.search(ln)
+        if m_gk and cur_w is not None:
+            if cur_w["status"] == "running":
+                cur_w["status"] = "rejected"
+            cur_w["pure_avg"] = float(m_gk.group(2))
+            cur_w["search_avg"] = float(m_gk.group(4))
+            cur_w["nr_elo"] = float(m_gk.group(6))
+            cur_w["s16_elo"] = float(m_gk.group(7))
+            in_eval_table = False
+            continue
+
+        if "[pr] Opened Draft PR" in ln and cur_w is not None:
+            pr_m = PR_URL_RE.search(ln)
+            if pr_m:
+                cur_w["status"] = "PR_OPEN"
+                cur_w["pr"] = pr_m.group(0)
+            continue
+
+        m_hl = G6_HEALTH_RE.search(ln)
+        if m_hl:
+            latest_health = {
+                "opening_hole": m_hl.group(1) == "True",
+                "wn_t40": float(m_hl.group(2)),
+                "wo_t30": float(m_hl.group(3)),
+                "midgame_passive": m_hl.group(4) == "True",
+                "eval_overfit": m_hl.group(5) == "True",
+                "s16_dip": m_hl.group(6) == "True",
+                "stagnation": int(m_hl.group(7)),
+            }
+            if cur_w is not None:
+                cur_w["wn_t40"] = latest_health["wn_t40"]
+                cur_w["wo_t30"] = latest_health["wo_t30"]
+            continue
+
+        m_st = G6_STEER_RE.search(ln)
+        if m_st:
+            latest_steer = m_st.group(1).strip()
+            continue
+
+        if "--- Held-Out Eval:" in ln and cur_w is not None:
+            suite_m = re.search(r"/\s*([a-z0-9_]+)\s*---", ln)
+            if suite_m:
+                cur_phase = f"Wave v{cur_w['wave_v']} · Eval {suite_m.group(1)}"
+            continue
+
+        m_sr = G6_SUMMARY_ROW_RE.match(ln)
+        if m_sr:
+            wv = int(m_sr.group(1))
+            tgt_w = next((w for w in waves if w["wave_v"] == wv), None)
+            if tgt_w is not None:
+                st_tok = m_sr.group(2)
+                if tgt_w["status"] != "noop":
+                    tgt_w["status"] = st_tok
+                tgt_w["pure_avg"] = float(m_sr.group(3))
+                tgt_w["evals"]["pure_26r_40k"] = float(m_sr.group(4))
+                tgt_w["evals"]["pure_26r_50k"] = float(m_sr.group(5))
+                tgt_w["search_avg"] = float(m_sr.group(6))
+                tgt_w["nr_elo"] = float(m_sr.group(7))
+                tgt_w["s16_elo"] = float(m_sr.group(8))
+
+    is_done = bool(G6_END_RE.search(text) or CLEANUP_RE.search(text))
+    completed_waves = [w for w in waves if w["status"] != "running"]
+    total_waves = max_waves or (waves[-1]["total"] if waves else None)
+    cur_step = len(completed_waves) if is_done else (waves[-1]["idx"] if waves else len(ppo_iters))
+    if not waves and ppo_iters:
+        total_waves = ppo_iters[-1]["total_iters"]
+        cur_step = ppo_iters[-1]["iter"]
+
+    # Elapsed time calculation
+    m_clean = None
+    for m in CLEANUP_RE.finditer(text):
+        m_clean = m
+    elapsed_s: Optional[float] = None
+    if m_clean:
+        elapsed_s = float(m_clean.group(3))
+    elif waves:
+        last_w = waves[-1]
+        base_s = last_w["elapsed_h"] * 3600.0
+        if last_w["duration_min"] is not None:
+            elapsed_s = base_s + last_w["duration_min"] * 60.0
+        else:
+            elapsed_s = base_s if base_s > 0 else None
+
+    elapsed_points: List[Tuple[int, float]] = []
+    for w in completed_waves:
+        if w["duration_min"] is not None:
+            elapsed_points.append((w["idx"], w["elapsed_h"] * 3600.0 + w["duration_min"] * 60.0))
+
+    eval_waves = [w for w in waves if w["search_avg"] is not None and w["pure_avg"] is not None]
+    best_search_w = max(eval_waves, key=lambda w: w["search_avg"]) if eval_waves else None
+    best_pure_w = max(eval_waves, key=lambda w: w["pure_avg"]) if eval_waves else None
+    last_ppo = ppo_iters[-1] if ppo_iters else None
+
+    # Primary chart: Held-Out Elo across waves (or live PPO Greedy/Ext % during Wave 1 before first held-out eval)
+    if eval_waves:
+        search_pts = [
+            {
+                "x": w["wave_v"],
+                "y": w["search_avg"],
+                "best": bool(best_search_w and w["wave_v"] == best_search_w["wave_v"]) or w["status"] in ("PR_OPEN", "WORK_UP"),
+            }
+            for w in eval_waves
+        ]
+        pure_pts = [
+            {"x": w["wave_v"], "y": w["pure_avg"], "best": bool(best_pure_w and w["wave_v"] == best_pure_w["wave_v"])}
+            for w in eval_waves
+        ]
+        prim_series = [
+            _make_series("search_26r", "Search26 Avg", search_pts, bold=True),
+            _make_series("pure_26r", "Pure26 Avg", pure_pts, bold=False),
+        ]
+        nr_pts = [{"x": w["wave_v"], "y": w["nr_elo"]} for w in eval_waves if w["nr_elo"] is not None]
+        if nr_pts:
+            prim_series.append(_make_series("nr_26", "Redir-OFF 26", nr_pts))
+        primary_chart = {
+            "title": "Held-Out Calibrated Arena Elo (40k + 50k)",
+            "unit": "",
+            "x_label": "v",
+            "ref_line": init_search,
+            "ref_label": "init search",
+            "series": prim_series,
+        }
+    else:
+        primary_chart = {
+            "title": "Live PPO Greedy Eval & Rollout Ext (%)",
+            "unit": "%",
+            "x_label": "iter",
+            "y_min": 0,
+            "y_max": 100,
+            "ref_line": cur_ppo_init_eval,
+            "ref_label": "init",
+            "series": [
+                _make_series(
+                    "eval_pct",
+                    "Greedy Eval %",
+                    [{"x": r["g_idx"], "y": r["eval_pct"], "best": r["is_best"]} for r in ppo_iters],
+                    bold=True,
+                ),
+                _make_series(
+                    "ext_pct",
+                    "Rollout Ext %",
+                    [{"x": r["g_idx"], "y": r["ext_pct"]} for r in ppo_iters],
+                ),
+            ],
+        }
+
+    # Secondary chart tabs
+    secondary: List[Dict[str, Any]] = []
+    if ppo_iters and eval_waves:
+        secondary.append(
+            {
+                "id": "ppo_eval",
+                "label": "PPO Eval %",
+                "title": "PPO Greedy Eval & Fresh Rollout Ext (%) Across Session",
+                "unit": "%",
+                "x_label": "step",
+                "y_min": 0,
+                "y_max": 100,
+                "series": [
+                    _make_series(
+                        "eval_pct",
+                        "Greedy Eval %",
+                        [{"x": r["g_idx"], "y": r["eval_pct"], "best": r["is_best"]} for r in ppo_iters],
+                        bold=True,
+                    ),
+                    _make_series("ext_pct", "Rollout Ext %", [{"x": r["g_idx"], "y": r["ext_pct"]} for r in ppo_iters]),
+                ],
+            }
+        )
+    if ppo_iters:
+        secondary.append(
+            {
+                "id": "kl",
+                "label": "KL & Clip",
+                "title": "PPO Main KL, Open KL & Clip Fraction",
+                "unit": "",
+                "x_label": "step",
+                "series": [
+                    _make_series("kl", "Main KL", [{"x": r["g_idx"], "y": r["kl"]} for r in ppo_iters], bold=True),
+                    _make_series("open_kl", "Open KL", [{"x": r["g_idx"], "y": r["open_kl"]} for r in ppo_iters]),
+                    _make_series("clip", "Clip Frac", [{"x": r["g_idx"], "y": r["clip"]} for r in ppo_iters]),
+                ],
+            }
+        )
+    if any("search_26r_40k" in w["evals"] and "search_26r_50k" in w["evals"] for w in eval_waves):
+        secondary.append(
+            {
+                "id": "seeds",
+                "label": "40k vs 50k",
+                "title": "Cross-Seed Stability (40k vs 50k Held-Out Elo)",
+                "unit": "",
+                "x_label": "v",
+                "series": [
+                    _make_series(
+                        "s40",
+                        "Search 40k",
+                        [{"x": w["wave_v"], "y": w["evals"]["search_26r_40k"]} for w in eval_waves if "search_26r_40k" in w["evals"]],
+                        bold=True,
+                    ),
+                    _make_series(
+                        "s50",
+                        "Search 50k",
+                        [{"x": w["wave_v"], "y": w["evals"]["search_26r_50k"]} for w in eval_waves if "search_26r_50k" in w["evals"]],
+                        bold=True,
+                    ),
+                    _make_series(
+                        "p40",
+                        "Pure 40k",
+                        [{"x": w["wave_v"], "y": w["evals"]["pure_26r_40k"]} for w in eval_waves if "pure_26r_40k" in w["evals"]],
+                    ),
+                    _make_series(
+                        "p50",
+                        "Pure 50k",
+                        [{"x": w["wave_v"], "y": w["evals"]["pure_26r_50k"]} for w in eval_waves if "pure_26r_50k" in w["evals"]],
+                    ),
+                ],
+            }
+        )
+    s16_pts = [{"x": w["wave_v"], "y": w["s16_elo"]} for w in eval_waves if w["s16_elo"] is not None]
+    if s16_pts:
+        secondary.append(
+            {
+                "id": "s16",
+                "label": "Standard16",
+                "title": "Standard16 Redir-ON Held-Out Elo (40k)",
+                "unit": "",
+                "x_label": "v",
+                "ref_line": 1180.0,
+                "ref_label": "1180 target",
+                "series": [_make_series("s16_elo", "Pure 16p Elo", s16_pts, bold=True)],
+            }
+        )
+    open_pts_wn = [{"x": w["wave_v"], "y": w["wn_t40"]} for w in waves if w["wn_t40"] is not None]
+    open_pts_wo = [{"x": w["wave_v"], "y": w["wo_t30"]} for w in waves if w["wo_t30"] is not None]
+    if open_pts_wn or open_pts_wo:
+        secondary.append(
+            {
+                "id": "opening",
+                "label": "Opening Δ",
+                "title": "Opening Production Deficit vs Wafflenn (t=40) & Waffleopt (t=30)",
+                "unit": "",
+                "x_label": "v",
+                "ref_line": 0.0,
+                "ref_label": "even",
+                "series": [
+                    _make_series("wn_t40", "wn t=40 prod Δ", open_pts_wn, bold=True),
+                    _make_series("wo_t30", "wo t=30 prod Δ", open_pts_wo),
+                ],
+            }
+        )
+    if any(r["dt_s"] is not None for r in ppo_iters):
+        secondary.append(
+            {
+                "id": "timing",
+                "label": "Iter Time",
+                "title": "PPO Iteration Wall Time (s)",
+                "unit": "s",
+                "x_label": "step",
+                "series": [
+                    _make_series(
+                        "dt_s",
+                        "s / iter",
+                        [{"x": r["g_idx"], "y": r["dt_s"]} for r in ppo_iters if r["dt_s"] is not None],
+                        bold=True,
+                    )
+                ],
+            }
+        )
+
+    # KPIs
+    s_delta = (best_search_w["search_avg"] - init_search) if (best_search_w and init_search is not None) else None
+    p_delta = (best_pure_w["pure_avg"] - init_pure) if (best_pure_w and init_pure is not None) else None
+    kpis = [
+        {
+            "label": "Best Search26 Elo",
+            "value": f"{best_search_w['search_avg']:.1f}" if best_search_w else (f"{init_search:.1f}" if init_search else "—"),
+            "sub": (
+                f"v{best_search_w['wave_v']} · {s_delta:+.1f} vs init"
+                + (
+                    f" ({best_search_w['evals'].get('search_26r_40k', 0):.0f}/{best_search_w['evals'].get('search_26r_50k', 0):.0f})"
+                    if "search_26r_50k" in best_search_w["evals"]
+                    else ""
+                )
+                if best_search_w and s_delta is not None
+                else ("awaiting first held-out eval")
+            ),
+            "tone": "good" if (s_delta is not None and s_delta >= 5.0) else "neutral",
+        },
+        {
+            "label": "Best Pure26 Elo",
+            "value": f"{best_pure_w['pure_avg']:.1f}" if best_pure_w else (f"{init_pure:.1f}" if init_pure else "—"),
+            "sub": (
+                f"v{best_pure_w['wave_v']} · {p_delta:+.1f} · s16 {best_pure_w['s16_elo']:.1f}"
+                if best_pure_w and p_delta is not None and best_pure_w["s16_elo"] is not None
+                else (f"v{best_pure_w['wave_v']} · {p_delta:+.1f}" if best_pure_w and p_delta is not None else "baseline")
+            ),
+            "tone": "good" if (p_delta is not None and p_delta >= 2.0) else "neutral",
+        },
+        {
+            "label": "Latest PPO Eval",
+            "value": _fmt_pct(last_ppo["eval_pct"] if last_ppo else cur_ppo_init_eval),
+            "sub": (
+                f"v{last_ppo['wave_v']} it {last_ppo['iter']}/{last_ppo['total_iters']} · ext {last_ppo['ext_pct']:.1f}%"
+                if last_ppo
+                else "initializing PPO"
+            ),
+            "tone": "good" if (last_ppo and last_ppo["is_best"]) else "neutral",
+        },
+        {
+            "label": "KL / EI Rate",
+            "value": f"{last_ppo['kl']:.3f}" if last_ppo else "—",
+            "sub": (
+                f"open {last_ppo['open_kl']:.3f} · cl {last_ppo['clip']:.2f} · EI {ei_accepts}/{ei_attempts}"
+                if last_ppo
+                else f"EI {ei_accepts}/{ei_attempts}"
+            ),
+            "tone": "warn" if (last_ppo and last_ppo["kl"] > 0.08) else "neutral",
+        },
+    ]
+
+    # Health chips
+    health: List[Dict[str, str]] = []
+    if latest_health:
+        oh = latest_health["opening_hole"]
+        health.append(
+            {
+                "label": f"open_hole {'YES' if oh else 'OK'} (wn {latest_health['wn_t40']:+.0f})",
+                "tone": "warn" if oh else "good",
+            }
+        )
+        if latest_health["s16_dip"]:
+            health.append({"label": "s16_dip (<1180)", "tone": "warn"})
+        if latest_health["eval_overfit"]:
+            health.append({"label": "eval_overfit", "tone": "warn"})
+        if latest_health["stagnation"] >= 2:
+            health.append({"label": f"stagnation {latest_health['stagnation']}w", "tone": "warn"})
+    if ei_attempts > 0:
+        health.append({"label": f"EI {ei_accepts}/{ei_attempts}", "tone": "good" if ei_accepts > 0 else "neutral"})
+    if latest_steer:
+        health.append({"label": f"steer: {latest_steer[:72]}", "tone": "neutral"})
+
+    # Table: wave scorecard if >=1 wave exists, else PPO iterations
+    if waves:
+        table_cols = ["Wave", "Status", "Search26", "Pure26", "s16", "PPO Best", "EI"]
+        table_rows = [
+            [
+                f"v{w['wave_v']}",
+                w["status"],
+                f"{w['search_avg']:.1f}" if w["search_avg"] is not None else "—",
+                f"{w['pure_avg']:.1f}" if w["pure_avg"] is not None else "—",
+                f"{w['s16_elo']:.1f}" if w["s16_elo"] is not None else "—",
+                f"{w['ppo_best']:.1f}%" if w["ppo_best"] is not None else "—",
+                w["ei"],
+            ]
+            for w in reversed(waves[-15:])
+        ]
+    else:
+        table_cols = ["Iter", "Eval %", "Ext %", "Main KL", "Open KL", "Clip", "Time"]
+        table_rows = [
+            [
+                f"{r['iter']}/{r['total_iters']}",
+                f"{r['eval_pct']:.1f}%{'*' if r['is_best'] else ''}",
+                f"{r['ext_pct']:.1f}%",
+                f"{r['kl']:.3f}",
+                f"{r['open_kl']:.3f}",
+                f"{r['clip']:.2f}",
+                f"{r['dt_s']:.0f}s" if r["dt_s"] is not None else "—",
+            ]
+            for r in reversed(ppo_iters[-15:])
+        ]
+
+    meta: Dict[str, str] = {}
+    if workers:
+        meta["workers"] = workers
+    if batch:
+        meta["batch"] = batch
+    if max_hours is not None:
+        meta["cap"] = f"{max_hours:.1f}h"
+    if waves:
+        meta["waves"] = f"v{waves[0]['wave_v']}..v{waves[-1]['wave_v']}"
+
+    headline_parts = []
+    if best_search_w:
+        headline_parts.append(f"search {best_search_w['search_avg']:.1f}")
+    if best_pure_w:
+        headline_parts.append(f"pure {best_pure_w['pure_avg']:.1f}")
+    if not headline_parts and last_ppo:
+        headline_parts.append(f"eval {last_ppo['eval_pct']:.1f}%")
+    if prs:
+        headline_parts.append(f"{len(prs)} PR{'s' if len(prs) != 1 else ''}")
+
+    return {
+        "kind": "galcon_gen6",
+        "category": "galcon",
+        "kind_label": "Galcon Gen 6.5",
+        "title": f"Galcon Gen 6.5 · {Path(path).parent.name if path.name == 'colab_log.md' else path.stem}",
+        "gpu": gpu,
+        "prs": prs,
+        "health": health,
+        "step": cur_step,
+        "total_steps": total_waves,
+        "step_label": "wave" if waves else "iter",
+        "elapsed_s": elapsed_s,
+        "elapsed_points": elapsed_points,
+        "is_done": is_done,
+        "phase_note": None if is_done else cur_phase,
+        "meta": meta,
+        "timing": None,
+        "kpis": kpis,
+        "charts": {"primary": primary_chart, "secondary": secondary},
+        "table": {"columns": table_cols, "rows": table_rows},
+        "headline": " · ".join(headline_parts) if headline_parts else "running",
+    }
+
+
+def _parse_agi_gtoc(text: str, path: Path, label: str, mtime: float) -> Optional[Dict[str, Any]]:
+    if not (GTOC_WAVE_RE.search(text) or GTOC_PROMO_RE.search(text) or "[gpu_parallel_search]" in text):
+        return None
+
+    gpu = _detect_gpu_short(text)
+    scoped_prs = re.findall(r"\[DRAFT PR OPENED\]\s+#\d+\s*->\s*(https://github\.com/\S+/pull/\d+)", text)
+    prs = sorted(set(scoped_prs), key=lambda u: int(u.rsplit("/", 1)[-1])) if scoped_prs else [u for u in _extract_prs(text) if "gtoc" in u.lower()]
+    ctrl_m = GTOC_CONTROL_RE.search(text)
+    control_j = float(ctrl_m.group(1)) if ctrl_m else None
+
+    waves: List[Dict[str, Any]] = []
+    cur_w: Optional[Dict[str, Any]] = None
+    promoted_list: List[Dict[str, Any]] = []
+    top_candidates: List[Dict[str, Any]] = []
+    final_bars = ""
+    cur_phase = "Initializing"
+
+    for raw in text.splitlines():
+        ln = raw.strip()
+        if not ln:
+            continue
+
+        m_w = GTOC_WAVE_RE.search(ln)
+        if m_w:
+            idx = len(waves) + 1
+            cur_w = {
+                "idx": idx,
+                "tag": f"v{m_w.group(1)}",
+                "total": int(m_w.group(2)),
+                "seed": m_w.group(3),
+                "elapsed_h": float(m_w.group(4)),
+                "best_j300": None,
+                "best_dj300": None,
+                "verified": 0,
+                "promoted": 0,
+                "gate_done": False,
+            }
+            waves.append(cur_w)
+            cur_phase = f"Wave {cur_w['tag']}/{cur_w['total']} (seed {cur_w['seed']})"
+            continue
+
+        m_ver = GTOC_VERIFIED_RE.search(ln)
+        if m_ver and cur_w is not None:
+            cur_w["verified"] += 1
+            continue
+
+        m_pt = GTOC_PARTNER_RE.search(ln)
+        if m_pt and cur_w is not None:
+            jv = float(m_pt.group(1))
+            if cur_w["best_j300"] is None or jv > cur_w["best_j300"]:
+                cur_w["best_j300"] = jv
+                if control_j is not None:
+                    cur_w["best_dj300"] = round(jv - control_j, 2)
+            continue
+
+        m_tr = GTOC_TABLE_ROW_RE.match(ln)
+        if m_tr:
+            j300 = float(m_tr.group(4))
+            dj300 = float(m_tr.group(5))
+            j500 = float(m_tr.group(6)) if m_tr.group(6) != "-" else None
+            cand = {
+                "rank": int(m_tr.group(1)) if m_tr.group(1) else None,
+                "source": m_tr.group(2) or (f"wave_{cur_w['idx']}" if cur_w else "search"),
+                "label": m_tr.group(3),
+                "j300": j300,
+                "dj300": dj300,
+                "j500": j500,
+                "er": float(m_tr.group(9)),
+                "eth": float(m_tr.group(10)),
+            }
+            if cand["rank"] is not None:
+                top_candidates.append(cand)
+            elif cur_w is not None and (cur_w["best_j300"] is None or j300 > cur_w["best_j300"]):
+                cur_w["best_j300"] = j300
+                cur_w["best_dj300"] = dj300
+            continue
+
+        m_g = GTOC_GATE_RE.search(ln)
+        if m_g and cur_w is not None:
+            cur_w["promoted"] = int(m_g.group(2))
+            cur_w["gate_done"] = True
+            cur_phase = f"Wave {cur_w['tag']} gate: {cur_w['promoted']} promoted"
+            continue
+
+        m_p = GTOC_PROMO_RE.search(ln)
+        if m_p:
+            j300 = float(m_p.group(3))
+            dj = float(m_p.group(4))
+            promoted_list.append(
+                {
+                    "cat": m_p.group(1),
+                    "label": m_p.group(2),
+                    "j300": j300,
+                    "margin": dj,
+                    "bar": float(m_p.group(5)),
+                    "j500": float(m_p.group(6)) if m_p.group(6) else None,
+                }
+            )
+            if cur_w is not None and (cur_w["best_j300"] is None or j300 > cur_w["best_j300"]):
+                cur_w["best_j300"] = j300
+                cur_w["best_dj300"] = round(j300 - control_j, 2) if control_j is not None else dj
+            continue
+
+        m_fb = GTOC_BAR_RE.search(ln)
+        if m_fb:
+            final_bars = m_fb.group(1).strip()
+
+    is_done = bool(GTOC_DONE_RE.search(text) or CLEANUP_RE.search(text))
+    total_waves = waves[-1]["total"] if waves else None
+    cur_step = len([w for w in waves if w["gate_done"]]) if is_done else len(waves)
+
+    m_clean = None
+    for m in CLEANUP_RE.finditer(text):
+        m_clean = m
+    elapsed_s = float(m_clean.group(3)) if m_clean else (waves[-1]["elapsed_h"] * 3600.0 if waves else None)
+    elapsed_points = [(w["idx"], w["elapsed_h"] * 3600.0) for w in waves if w["elapsed_h"] > 0]
+
+    # Best J300 across promoted, leaderboard, and per-wave highs
+    all_j = [p["j300"] for p in promoted_list] + [c["j300"] for c in top_candidates] + [w["best_j300"] for w in waves if w["best_j300"] is not None]
+    best_j300 = max(all_j) if all_j else None
+    best_dj = (best_j300 - control_j) if (best_j300 is not None and control_j is not None) else None
+
+    wave_j_pts = []
+    cum_j_pts = []
+    running_max = control_j or 0.0
+    for w in waves:
+        if w["best_j300"] is not None:
+            running_max = max(running_max, w["best_j300"])
+            wave_j_pts.append({"x": w["idx"], "y": w["best_j300"], "best": w["promoted"] > 0})
+            cum_j_pts.append({"x": w["idx"], "y": running_max, "best": False})
+
+    primary_chart = {
+        "title": "Wave Best J300 vs Control Baseline",
+        "unit": "",
+        "x_label": "wave",
+        "ref_line": control_j,
+        "ref_label": f"control {control_j:.1f}" if control_j else None,
+        "series": [
+            _make_series("wave_j300", "Wave Best J300", wave_j_pts, bold=True),
+            _make_series("cum_j300", "Session Max J300", cum_j_pts),
+        ],
+    }
+
+    secondary: List[Dict[str, Any]] = []
+    dj_pts = [{"x": w["idx"], "y": w["best_dj300"], "best": w["promoted"] > 0} for w in waves if w["best_dj300"] is not None]
+    if dj_pts:
+        secondary.append(
+            {
+                "id": "dj300",
+                "label": "ΔJ300",
+                "title": "Wave Best ΔJ300 vs Control",
+                "unit": "",
+                "x_label": "wave",
+                "ref_line": 0.0,
+                "ref_label": "0",
+                "series": [_make_series("dj300", "ΔJ300", dj_pts, bold=True)],
+            }
+        )
+    if waves:
+        secondary.append(
+            {
+                "id": "verified",
+                "label": "Verified / Promoted",
+                "title": "Verified Novel Ships & Promoted Winners per Wave",
+                "unit": "",
+                "x_label": "wave",
+                "series": [
+                    _make_series("verified", "Verified Ships", [{"x": w["idx"], "y": w["verified"]} for w in waves], bold=True),
+                    _make_series("promoted", "Promoted", [{"x": w["idx"], "y": w["promoted"]} for w in waves]),
+                ],
+            }
+        )
+
+    tot_promo = sum(w["promoted"] for w in waves) or len(promoted_list)
+    tot_ver = sum(w["verified"] for w in waves)
+    kpis = [
+        {
+            "label": "Best J300",
+            "value": f"{best_j300:.2f}" if best_j300 is not None else "—",
+            "sub": f"{best_dj:+.2f} vs ctrl {control_j:.2f}" if best_dj is not None and control_j is not None else "searching",
+            "tone": "good" if (best_dj is not None and best_dj > 0) else "neutral",
+        },
+        {
+            "label": "Promoted / PRs",
+            "value": f"{tot_promo} / {len(prs)}",
+            "sub": f"{tot_ver} verified ships" if tot_ver else f"{len(waves)} waves",
+            "tone": "good" if tot_promo > 0 else "neutral",
+        },
+        {
+            "label": "Control J300",
+            "value": f"{control_j:.2f}" if control_j is not None else "—",
+            "sub": "base solution",
+            "tone": "neutral",
+        },
+        {
+            "label": "Best J500",
+            "value": f"{max((p['j500'] for p in promoted_list if p['j500']), default=0):.2f}" if any(p["j500"] for p in promoted_list) else "—",
+            "sub": "500-sweep confirm",
+            "tone": "neutral",
+        },
+    ]
+
+    health: List[Dict[str, str]] = []
+    if final_bars:
+        health.append({"label": f"bars: {final_bars[:72]}", "tone": "neutral"})
+
+    if top_candidates:
+        table_cols = ["#", "Label", "J300", "dJ300", "J500", "Er", "Eth"]
+        table_rows = [
+            [
+                str(c["rank"] or i + 1),
+                c["label"][-26:],
+                f"{c['j300']:.2f}",
+                f"{c['dj300']:+.2f}",
+                f"{c['j500']:.2f}" if c["j500"] is not None else "—",
+                f"{c['er']:.3f}",
+                f"{c['eth']:.3f}",
+            ]
+            for i, c in enumerate(top_candidates[:12])
+        ]
+    else:
+        table_cols = ["Wave", "Seed", "Best J300", "ΔJ300", "Verified", "Promoted"]
+        table_rows = [
+            [
+                w["tag"],
+                w["seed"],
+                f"{w['best_j300']:.2f}" if w["best_j300"] is not None else "—",
+                f"{w['best_dj300']:+.2f}" if w["best_dj300"] is not None else "—",
+                str(w["verified"]),
+                str(w["promoted"]),
+            ]
+            for w in reversed(waves[-15:])
+        ]
+
+    hl = f"best J300 {best_j300:.2f}" if best_j300 is not None else f"{len(waves)} waves"
+    if best_dj is not None:
+        hl += f" ({best_dj:+.1f})"
+    if prs:
+        hl += f" · {len(prs)} PR"
+
+    return {
+        "kind": "agi_gtoc",
+        "category": "gtoc",
+        "kind_label": "AGI-GTOC Search",
+        "title": f"AGI-GTOC · {Path(path).parent.name if path.name == 'colab_log.md' else path.stem}",
+        "gpu": gpu,
+        "prs": prs,
+        "health": health,
+        "step": cur_step,
+        "total_steps": total_waves,
+        "step_label": "wave",
+        "elapsed_s": elapsed_s,
+        "elapsed_points": elapsed_points,
+        "is_done": is_done,
+        "phase_note": None if is_done else cur_phase,
+        "meta": {"control": f"{control_j:.2f}"} if control_j else {},
+        "timing": None,
+        "kpis": kpis,
+        "charts": {"primary": primary_chart, "secondary": secondary},
+        "table": {"columns": table_cols, "rows": table_rows},
+        "headline": hl,
+    }
+
+
+def _parse_exoplanet(text: str, path: Path, label: str, mtime: float) -> Optional[Dict[str, Any]]:
+    has_shard = bool(EXO_SHARD_RE.search(text))
+    has_star = bool(EXO_STAR_RE.search(text))
+    if not (has_shard or has_star):
+        return None
+
+    gpu = _detect_gpu_short(text)
+    scoped_prs = re.findall(r"\[publish\]\s+opened Draft PR:\s*(https://github\.com/\S+/pull/\d+)", text)
+    prs = sorted(set(scoped_prs), key=lambda u: int(u.rsplit("/", 1)[-1])) if scoped_prs else [u for u in _extract_prs(text) if "exoplanet" in u.lower()]
+    cpu_m = EXO_CPU_RE.search(text)
+    cpu_th = cpu_m.group(1) if cpu_m else None
+
+    shards: List[Dict[str, Any]] = []
+    cur_shard: Optional[Dict[str, Any]] = None
+    total_shards: Optional[int] = None
+    star_cur = 0
+    star_tot = 0
+    clean_hits: List[Dict[str, Any]] = []
+    flagged_count = 0
+    clean_count = 0
+    high_sde_clean = 0
+    star_sec_samples: List[Tuple[int, float]] = []
+    sde_buckets: List[Dict[str, Any]] = []
+    bucket_sdes: List[float] = []
+    bucket_clean = 0
+    bucket_n = 0
+    bucket_idx = 0
+
+    for raw in text.splitlines():
+        ln = raw.strip()
+        if not ln:
+            continue
+
+        m_sh = EXO_SHARD_RE.match(ln)
+        if m_sh:
+            cur_n, tot_n = int(m_sh.group(1)), int(m_sh.group(2))
+            total_shards = tot_n
+            cur_shard = {
+                "idx": cur_n,
+                "total": tot_n,
+                "tag": m_sh.group(3),
+                "elapsed_h": float(m_sh.group(4)) if m_sh.group(4) else None,
+                "disk_gib": float(m_sh.group(5)) if m_sh.group(5) else None,
+                "stars": 0,
+                "star_tot": 0,
+                "clean": 0,
+                "high_sde": 0,
+            }
+            shards.append(cur_shard)
+            star_cur = 0
+            star_tot = 0
+            continue
+
+        m_st = EXO_STAR_RE.match(ln)
+        if m_st:
+            sc, st_n = int(m_st.group(1)), int(m_st.group(2))
+            tic = m_st.group(3)
+            sec = float(m_st.group(4))
+            per = float(m_st.group(5))
+            sde = float(m_st.group(6))
+            snr = float(m_st.group(7))
+            flags = m_st.group(8).strip()
+            star_cur, star_tot = sc, st_n
+            is_clean = not flags
+            if is_clean:
+                clean_count += 1
+                if sde >= 10.0:
+                    high_sde_clean += 1
+                    clean_hits.append(
+                        {
+                            "tic": tic,
+                            "shard": cur_shard["tag"] if cur_shard else "—",
+                            "p": per,
+                            "sde": sde,
+                            "snr": snr,
+                        }
+                    )
+            else:
+                flagged_count += 1
+            if cur_shard is not None:
+                cur_shard["stars"] = sc
+                cur_shard["star_tot"] = st_n
+                if is_clean:
+                    cur_shard["clean"] += 1
+                    if sde >= 10.0:
+                        cur_shard["high_sde"] += 1
+
+            bucket_sdes.append(sde)
+            bucket_clean += 1 if (is_clean and sde >= 10.0) else 0
+            bucket_n += 1
+            if bucket_n >= 100:
+                bucket_idx += 1
+                sde_buckets.append(
+                    {
+                        "x": bucket_idx * 100,
+                        "mean_sde": round(statistics.mean(bucket_sdes), 2),
+                        "max_sde": round(max(bucket_sdes), 2),
+                        "hi_pct": round(100.0 * bucket_clean / bucket_n, 1),
+                        "sec": round(sec, 1),
+                    }
+                )
+                star_sec_samples.append((bucket_idx * 100, sec))
+                bucket_sdes = []
+                bucket_clean = 0
+                bucket_n = 0
+
+    if bucket_n > 0:
+        bucket_idx += 1
+        sde_buckets.append(
+            {
+                "x": (bucket_idx - 1) * 100 + bucket_n,
+                "mean_sde": round(statistics.mean(bucket_sdes), 2),
+                "max_sde": round(max(bucket_sdes), 2),
+                "hi_pct": round(100.0 * bucket_clean / bucket_n, 1),
+                "sec": round(star_sec_samples[-1][1], 1) if star_sec_samples else 0.0,
+            }
+        )
+
+    m_clean = None
+    for m in CLEANUP_RE.finditer(text):
+        m_clean = m
+    is_done = bool(m_clean or EXO_DONE_RE.search(text))
+    if not is_done and cur_shard and total_shards and cur_shard["idx"] >= total_shards and star_tot > 0 and star_cur >= star_tot and prs:
+        is_done = True
+
+    # Progress: use star progress within current shard, or shard progress across multi-shard run
+    if total_shards and cur_shard:
+        shard_frac = (star_cur / star_tot) if star_tot > 0 else 0.0
+        overall_pct = 100.0 if is_done else round(100.0 * ((cur_shard["idx"] - 1) + shard_frac) / total_shards, 1)
+        step = star_cur if star_tot > 0 else cur_shard["idx"]
+        total_steps = star_tot if star_tot > 0 else total_shards
+        step_label = "star" if star_tot > 0 else "shard"
+        phase_note = f"Shard {cur_shard['idx']}/{total_shards} ({cur_shard['tag']}) · {overall_pct:.1f}% overall"
+    else:
+        step = star_cur
+        total_steps = star_tot or None
+        step_label = "star"
+        phase_note = f"Scanning TIC lightcurves ({star_cur:,}/{star_tot:,})" if star_tot else None
+
+    m_fin = None
+    for m in EXO_FIN_RE.finditer(text):
+        m_fin = m
+    elapsed_s: Optional[float] = None
+    if m_clean:
+        elapsed_s = float(m_clean.group(3))
+    elif m_fin:
+        elapsed_s = float(m_fin.group(1)) * 60.0
+    elif cur_shard and cur_shard["elapsed_h"] is not None:
+        elapsed_s = cur_shard["elapsed_h"] * 3600.0
+
+    # Keep top clean high-SDE detections sorted by SDE descending
+    clean_hits.sort(key=lambda h: (-h["sde"], -h["snr"]))
+    top_hits = clean_hits[:15]
+    tot_seen = clean_count + flagged_count
+    clean_pct = (100.0 * clean_count / tot_seen) if tot_seen > 0 else None
+    max_sde = top_hits[0]["sde"] if top_hits else (max((b["max_sde"] for b in sde_buckets), default=None))
+
+    primary_chart = {
+        "title": "Transit Detection SDE (per 100-star window)",
+        "unit": "",
+        "x_label": "stars",
+        "ref_line": 10.0,
+        "ref_label": "SDE 10",
+        "series": [
+            _make_series("max_sde", "Window Max SDE", [{"x": b["x"], "y": b["max_sde"], "best": b["max_sde"] >= 14.0} for b in sde_buckets], bold=True),
+            _make_series("mean_sde", "Mean SDE", [{"x": b["x"], "y": b["mean_sde"]} for b in sde_buckets]),
+        ],
+    }
+
+    secondary: List[Dict[str, Any]] = []
+    if sde_buckets:
+        secondary.append(
+            {
+                "id": "hit_rate",
+                "label": "Clean SDE>=10 %",
+                "title": "Clean High-SDE Candidate Rate (% per 100 stars)",
+                "unit": "%",
+                "x_label": "stars",
+                "series": [_make_series("hi_pct", "Clean SDE>=10 %", [{"x": b["x"], "y": b["hi_pct"]} for b in sde_buckets], bold=True)],
+            }
+        )
+    if star_sec_samples:
+        secondary.append(
+            {
+                "id": "throughput",
+                "label": "Star Time",
+                "title": "Per-Star GPU+Vet Latency (s)",
+                "unit": "s",
+                "x_label": "stars",
+                "series": [_make_series("sec", "s / star", [{"x": x, "y": s} for x, s in star_sec_samples], bold=True)],
+            }
+        )
+
+    kpis = [
+        {
+            "label": "Shard Progress",
+            "value": f"{cur_shard['idx']}/{total_shards}" if (cur_shard and total_shards) else f"{star_cur:,}",
+            "sub": f"{cur_shard['tag']} · {star_cur:,}/{star_tot:,} stars" if cur_shard and star_tot else f"{tot_seen:,} parsed",
+            "tone": "good" if is_done else "neutral",
+        },
+        {
+            "label": "Clean SDE >= 10",
+            "value": f"{high_sde_clean:,}",
+            "sub": f"max SDE {max_sde:.1f}" if max_sde is not None else "scanning",
+            "tone": "good" if high_sde_clean > 0 else "neutral",
+        },
+        {
+            "label": "Clean Rate",
+            "value": _fmt_pct(clean_pct),
+            "sub": f"{clean_count:,} clean · {flagged_count:,} flagged",
+            "tone": "neutral",
+        },
+        {
+            "label": "Draft PRs",
+            "value": str(len(prs)),
+            "sub": f"disk {cur_shard['disk_gib']:.0f} GiB free" if (cur_shard and cur_shard["disk_gib"] is not None) else "shards published",
+            "tone": "good" if prs else "neutral",
+        },
+    ]
+
+    health: List[Dict[str, str]] = []
+    if cur_shard and cur_shard["disk_gib"] is not None:
+        health.append(
+            {
+                "label": f"disk {cur_shard['disk_gib']:.1f} GiB free",
+                "tone": "warn" if cur_shard["disk_gib"] < 20.0 else "good",
+            }
+        )
+    if top_hits:
+        health.append({"label": f"top TIC {top_hits[0]['tic']} (SDE {top_hits[0]['sde']:.1f}, P={top_hits[0]['p']:.2f}d)", "tone": "good"})
+
+    table_cols = ["TIC", "Shard", "Period (d)", "SDE", "SNR"]
+    table_rows = [
+        [h["tic"], h["shard"][-18:], f"{h['p']:.4f}", f"{h['sde']:.1f}", f"{h['snr']:.1f}"]
+        for h in top_hits
+    ]
+
+    meta: Dict[str, str] = {}
+    if cpu_th:
+        meta["threads"] = cpu_th
+    if cur_shard:
+        meta["shard"] = cur_shard["tag"]
+
+    hl_parts = []
+    if cur_shard and total_shards:
+        hl_parts.append(f"shard {cur_shard['idx']}/{total_shards}")
+    if star_tot > 0:
+        hl_parts.append(f"{star_cur:,}/{star_tot:,} stars")
+    if high_sde_clean > 0:
+        hl_parts.append(f"{high_sde_clean} SDE>=10")
+    if prs:
+        hl_parts.append(f"{len(prs)} PR")
+
+    return {
+        "kind": "exoplanet",
+        "category": "exoplanet",
+        "kind_label": "Exoplanet Hunt",
+        "title": f"Exoplanet · {Path(path).parent.name if path.name == 'colab_log.md' else path.stem}",
+        "gpu": gpu,
+        "prs": prs,
+        "health": health,
+        "step": step,
+        "total_steps": total_steps,
+        "step_label": step_label,
+        "elapsed_s": elapsed_s,
+        "elapsed_points": [],
+        "is_done": is_done,
+        "phase_note": None if is_done else phase_note,
+        "meta": meta,
+        "timing": None,
+        "kpis": kpis,
+        "charts": {"primary": primary_chart, "secondary": secondary},
+        "table": {"columns": table_cols, "rows": table_rows},
+        "headline": " · ".join(hl_parts) if hl_parts else "scanning",
+    }
+
+
+# ---------------------------------------------------------------------------
+# Legacy Parsers (Orbit Wars PPO, Soft-KD, Galcon Gen4 PPO/Sup, JSONL, Generic)
+# ---------------------------------------------------------------------------
 
 
 def _parse_orbit_ppo(text: str, path: Path, label: str, mtime: float) -> Optional[Dict[str, Any]]:
@@ -284,7 +1675,6 @@ def _parse_orbit_ppo(text: str, path: Path, label: str, mtime: float) -> Optiona
     cur_step = rows[-1]["step"] if rows else 0
     is_done = bool(OW_PPO_DONE_RE.search(text)) or (total_steps is not None and cur_step >= total_steps and cur_step > 0)
 
-    # Collect eval point series (step 0 baseline + eval iterations)
     eval_keys: List[str] = []
     for k in base_evals:
         if k not in eval_keys:
@@ -308,7 +1698,6 @@ def _parse_orbit_ppo(text: str, path: Path, label: str, mtime: float) -> Optiona
             lbl = "Eval Avg" if k == "avg" else k
             primary_series.append(_make_series(k, lbl, pts, bold=(k == "avg")))
 
-    # Best and latest eval stats
     best_eval: Optional[Tuple[int, float]] = None
     latest_eval: Optional[Tuple[int, float]] = None
     if "avg" in base_evals:
@@ -385,17 +1774,8 @@ def _parse_orbit_ppo(text: str, path: Path, label: str, mtime: float) -> Optiona
                 "title": "Iteration Time Breakdown (s)",
                 "unit": "s",
                 "series": [
-                    _make_series(
-                        "roll_s",
-                        "Rollout (s)",
-                        [{"x": r["step"], "y": r["roll_s"]} for r in rows if r["roll_s"] is not None],
-                        bold=True,
-                    ),
-                    _make_series(
-                        "upd_s",
-                        "Update (s)",
-                        [{"x": r["step"], "y": r["upd_s"]} for r in rows if r["upd_s"] is not None],
-                    ),
+                    _make_series("roll_s", "Rollout (s)", [{"x": r["step"], "y": r["roll_s"]} for r in rows if r["roll_s"] is not None], bold=True),
+                    _make_series("upd_s", "Update (s)", [{"x": r["step"], "y": r["upd_s"]} for r in rows if r["upd_s"] is not None]),
                 ],
             }
         )
@@ -462,8 +1842,12 @@ def _parse_orbit_ppo(text: str, path: Path, label: str, mtime: float) -> Optiona
 
     return {
         "kind": "orbit_ppo",
+        "category": "orbit",
         "kind_label": "Orbit Wars PPO",
         "title": f"Orbit Wars PPO · {ckpt}",
+        "gpu": _detect_gpu_short(text),
+        "prs": _extract_prs(text),
+        "health": [],
         "step": cur_step,
         "total_steps": total_steps,
         "step_label": "iter",
@@ -632,8 +2016,12 @@ def _parse_orbit_softkd(text: str, path: Path, label: str, mtime: float) -> Opti
 
     return {
         "kind": "orbit_softkd",
+        "category": "orbit",
         "kind_label": "Orbit Wars Soft-KD",
         "title": f"Orbit Wars Soft-KD ({params})" if params else "Orbit Wars Soft-KD",
+        "gpu": _detect_gpu_short(text),
+        "prs": _extract_prs(text),
+        "health": [],
         "step": cur_step,
         "total_steps": total_steps,
         "step_label": "ep",
@@ -760,8 +2148,12 @@ def _parse_galcon_ppo(text: str, path: Path, label: str, mtime: float) -> Option
 
     return {
         "kind": "galcon_ppo",
+        "category": "galcon",
         "kind_label": "Galcon PPO",
         "title": hdr_m.group(1) if hdr_m else "Galcon Gen4 PPO",
+        "gpu": _detect_gpu_short(text),
+        "prs": _extract_prs(text),
+        "health": [],
         "step": cur_step,
         "total_steps": total_steps,
         "step_label": "iter",
@@ -828,8 +2220,12 @@ def _parse_galcon_sup(text: str, path: Path, label: str, mtime: float) -> Option
     last = rows[-1]
     return {
         "kind": "galcon_sup",
+        "category": "galcon",
         "kind_label": "Galcon Supervised",
         "title": title or "Galcon Supervised",
+        "gpu": _detect_gpu_short(text),
+        "prs": _extract_prs(text),
+        "health": [],
         "step": last["step"],
         "total_steps": last["total_steps"],
         "step_label": "ep",
@@ -889,7 +2285,7 @@ def _parse_jsonl(text: str, path: Path, label: str, mtime: float) -> Optional[Di
         try:
             obj = json.loads(s)
         except json.JSONDecodeError:
-            continue  # gracefully skip partial/mid-write trailing JSON line
+            continue
         if isinstance(obj, dict):
             records.append(obj)
     if not records:
@@ -945,7 +2341,7 @@ def _parse_jsonl(text: str, path: Path, label: str, mtime: float) -> Optional[Di
     if not numeric_keys:
         return None
 
-    primary_kws = ("eval", "val", "acc", "win", "wr", "score", "reward", "f1", "auc")
+    primary_kws = ("eval", "val", "acc", "win", "wr", "score", "reward", "f1", "auc", "elo")
     primary_keys = [k for k in numeric_keys if any(w in k.lower() for w in primary_kws) and "loss" not in k.lower()]
     if not primary_keys:
         primary_keys = numeric_keys[:2]
@@ -993,8 +2389,12 @@ def _parse_jsonl(text: str, path: Path, label: str, mtime: float) -> Optional[Di
     table_keys = numeric_keys[:5]
     return {
         "kind": "jsonl",
+        "category": "other",
         "kind_label": "Metrics JSONL",
         "title": str(title) if title else label,
+        "gpu": "",
+        "prs": [],
+        "health": [],
         "step": last_step,
         "total_steps": total_steps,
         "step_label": step_label,
@@ -1026,6 +2426,10 @@ def _parse_jsonl(text: str, path: Path, label: str, mtime: float) -> Optional[Di
 
 
 def _parse_generic_log(text: str, path: Path, label: str, mtime: float) -> Optional[Dict[str, Any]]:
+    metric_hints = (
+        "loss", "acc", "val", "eval", "score", "reward", "kl", "f1", "auc",
+        "elo", "mse", "mae", "bce", "wr", "ppl", "top1", "iou", "psnr", "sde",
+    )
     rows: List[Tuple[int, Optional[int], Dict[str, float]]] = []
     key_order: List[str] = []
     for ln in text.splitlines():
@@ -1038,9 +2442,8 @@ def _parse_generic_log(text: str, path: Path, label: str, mtime: float) -> Optio
         metrics: Dict[str, float] = {}
         for k, v, _pct in kvs:
             kl = k.lower()
-            if kl in ("step", "iter", "iteration", "epoch", "ep", "lr"):
-                if kl == "lr":
-                    continue
+            if kl in ("step", "iter", "iteration", "epoch", "ep", "lr") or k.isupper():
+                continue
             try:
                 metrics[k] = float(v)
             except ValueError:
@@ -1051,7 +2454,9 @@ def _parse_generic_log(text: str, path: Path, label: str, mtime: float) -> Optio
             continue
         rows.append((int(sm.group(1)), int(sm.group(2)) if sm.group(2) else None, metrics))
 
-    if len(rows) < 1 or not key_order:
+    distinct_steps = {st for st, _tot, _m in rows}
+    has_metric_key = any(any(h in k.lower() for h in metric_hints) for k in key_order)
+    if len(distinct_steps) < 2 or not key_order or not has_metric_key:
         return None
 
     last_step, total_steps, last_m = rows[-1]
@@ -1059,8 +2464,12 @@ def _parse_generic_log(text: str, path: Path, label: str, mtime: float) -> Optio
     secondary_keys = key_order[2:6]
     return {
         "kind": "generic_log",
+        "category": "other",
         "kind_label": "Generic Training Log",
         "title": label,
+        "gpu": _detect_gpu_short(text),
+        "prs": _extract_prs(text),
+        "health": [],
         "step": last_step,
         "total_steps": total_steps,
         "step_label": "step",
@@ -1100,22 +2509,10 @@ def _parse_generic_log(text: str, path: Path, label: str, mtime: float) -> Optio
     }
 
 
-def _avg_timing(rows: List[Dict[str, Any]]) -> Optional[Dict[str, float]]:
-    rolls = [r["roll_s"] for r in rows if r.get("roll_s") is not None]
-    upds = [r["upd_s"] for r in rows if r.get("upd_s") is not None]
-    if not rolls and not upds:
-        return None
-    out: Dict[str, float] = {}
-    if rolls:
-        out["last_roll_s"] = rolls[-1]
-        out["avg_roll_s"] = statistics.mean(rolls[-5:])
-    if upds:
-        out["last_upd_s"] = upds[-1]
-        out["avg_upd_s"] = statistics.mean(upds[-5:])
-    return out
-
-
 PARSERS: List[Callable[[str, Path, str, float], Optional[Dict[str, Any]]]] = [
+    _parse_galcon_gen6,
+    _parse_agi_gtoc,
+    _parse_exoplanet,
     _parse_orbit_ppo,
     _parse_orbit_softkd,
     _parse_galcon_ppo,
@@ -1124,25 +2521,52 @@ PARSERS: List[Callable[[str, Path, str, float], Optional[Dict[str, Any]]]] = [
 ]
 
 
-def parse_file(path: Path, label: str, now_s: float) -> Optional[Dict[str, Any]]:
-    try:
-        st = path.stat()
-        text = _read_text_bounded(path)
-    except OSError:
-        return None
+def _pick_ordered_parsers(path: Path, text: str) -> List[Callable[[str, Path, str, float], Optional[Dict[str, Any]]]]:
+    """Prioritize parser matching the file/folder name so reused sticky-VM logs pick the active repo."""
+    hint = f"{path.parent.name}/{path.name}".lower()
+    if "exoplanet" in hint:
+        return [_parse_exoplanet] + [p for p in PARSERS if p is not _parse_exoplanet]
+    if "gtoc" in hint:
+        return [_parse_agi_gtoc] + [p for p in PARSERS if p is not _parse_agi_gtoc]
+    if "galcon_gen6" in hint or "gen65" in hint:
+        return [_parse_galcon_gen6] + [p for p in PARSERS if p is not _parse_galcon_gen6]
+    return PARSERS
 
-    parsed: Optional[Dict[str, Any]] = None
-    if path.suffix == ".jsonl":
-        parsed = _parse_jsonl(text, path, label, st.st_mtime)
-    else:
-        for fn in PARSERS:
-            parsed = fn(text, path, label, st.st_mtime)
-            if parsed is not None:
+
+def _split_combo_streams(text: str) -> Optional[List[Tuple[str, str, Optional[str], Optional[int]]]]:
+    """Demultiplex 2-on-1 colab_combo_nb.py logs into per-job (sub_label, text, latest_hb, exit_rc) streams."""
+    labels = list(dict.fromkeys(COMBO_LAUNCH_RE.findall(text)))
+    if not labels:
+        return None
+    gpu_hdr = "\n".join(ln for ln in text.splitlines()[:40] if any(k in ln for k in ("NVIDIA", "Blackwell", "RTX PRO", "A100", "H100", "CPUs:", "gpu-")))
+    done_map: Dict[str, int] = {}
+    for lbl, rc_s, _el in COMBO_DONE_RE.findall(text):
+        done_map[lbl] = int(rc_s)
+    latest_hb: Optional[str] = None
+    for m in COMBO_HB_RE.finditer(text):
+        latest_hb = m.group(1).strip()
+
+    buckets: Dict[str, List[str]] = {lbl: ([gpu_hdr] if gpu_hdr else []) for lbl in labels}
+    for raw in text.splitlines():
+        for lbl in labels:
+            pref = f"[{lbl}] "
+            if raw.startswith(pref):
+                buckets[lbl].append(raw[len(pref) :])
                 break
-    if parsed is None:
-        return None
+    return [(lbl, "\n".join(buckets[lbl]), latest_hb, done_map.get(lbl)) for lbl in labels]
 
-    age_s = max(0.0, now_s - st.st_mtime)
+
+def _finalize_parsed_run(
+    parsed: Dict[str, Any],
+    path: Path,
+    label: str,
+    text: str,
+    mtime: float,
+    now_s: float,
+    *,
+    id_suffix: str = "",
+) -> Dict[str, Any]:
+    age_s = max(0.0, now_s - mtime)
     status = "done" if parsed["is_done"] else ("live" if age_s <= LIVE_THRESHOLD_S else "stale")
     sec_per_step, eta_s = _compute_eta_s(
         status,
@@ -1152,13 +2576,15 @@ def parse_file(path: Path, label: str, now_s: float) -> Optional[Dict[str, Any]]
         age_s,
     )
     tail = [ln[:300] for ln in text.splitlines() if ln.strip()][-25:]
-    run_id = hashlib.sha1(str(path.resolve()).encode("utf-8")).hexdigest()[:12]
+    id_src = f"{path.resolve()}::{id_suffix}" if id_suffix else str(path.resolve())
+    run_id = hashlib.sha1(id_src.encode("utf-8")).hexdigest()[:12]
 
-    parsed.update(
+    out = dict(parsed)
+    out.update(
         {
             "id": run_id,
             "status": status,
-            "mtime_ms": int(st.st_mtime * 1000),
+            "mtime_ms": int(mtime * 1000),
             "age_s": round(age_s, 1),
             "source": label,
             "path": str(path),
@@ -1167,8 +2593,92 @@ def parse_file(path: Path, label: str, now_s: float) -> Optional[Dict[str, Any]]
             "tail": tail,
         }
     )
-    parsed.pop("is_done", None)
-    return parsed
+    out.setdefault("category", "other")
+    out.setdefault("gpu", "")
+    out.setdefault("prs", [])
+    out.setdefault("health", [])
+    out.pop("is_done", None)
+    return out
+
+
+def _parse_file_raw(path: Path, label: str, st: os.stat_result) -> List[Tuple[Dict[str, Any], str, str, str]]:
+    """Parse one file into raw (parsed_dict, source_label, tail_text, id_suffix) entries (cacheable)."""
+    try:
+        raw_text = _read_text_bounded(path)
+    except OSError:
+        return []
+
+    clean_text = ANSI_RE.sub("", raw_text)
+    if path.name == "colab_log.md":
+        clean_text = _extract_colab_md_outputs(clean_text)
+
+    if path.suffix == ".jsonl":
+        p = _parse_jsonl(clean_text, path, label, st.st_mtime)
+        return [(p, label, clean_text, "")] if p is not None else []
+
+    # Check for 2-on-1 combo log first and demultiplex into individual live sub-runs
+    combo_streams = _split_combo_streams(clean_text)
+    if combo_streams:
+        items: List[Tuple[Dict[str, Any], str, str, str]] = []
+        for sub_lbl, sub_txt, latest_hb, sub_rc in combo_streams:
+            parsed: Optional[Dict[str, Any]] = None
+            for fn in _pick_ordered_parsers(Path(sub_lbl), sub_txt):
+                parsed = fn(sub_txt, path, f"{label} [{sub_lbl}]", st.st_mtime)
+                if parsed is not None:
+                    break
+            if parsed is None:
+                continue
+            parsed["title"] = f"{parsed['kind_label']} · {sub_lbl} (combo)"
+            if sub_rc is not None:
+                parsed["is_done"] = True
+            if latest_hb and not parsed["is_done"]:
+                parsed.setdefault("health", []).append({"label": f"combo: {latest_hb[:68]}", "tone": "neutral"})
+            items.append((parsed, f"{label} [{sub_lbl}]", sub_txt, sub_lbl))
+        if items:
+            return items
+
+    for fn in _pick_ordered_parsers(path, clean_text):
+        parsed = fn(clean_text, path, label, st.st_mtime)
+        if parsed is not None:
+            return [(parsed, label, clean_text, "")]
+    return []
+
+
+def parse_file_multi(path: Path, label: str, now_s: float) -> List[Dict[str, Any]]:
+    """Parse a file (using mtime+size cache) into 0, 1, or N (combo) run payloads."""
+    try:
+        st = path.stat()
+        key = str(path.resolve())
+    except OSError:
+        return []
+
+    with _FILE_PARSE_CACHE_LOCK:
+        hit = _FILE_PARSE_CACHE.get(key)
+        if hit is not None and hit[0] == st.st_mtime_ns and hit[1] == st.st_size:
+            raw_entries = hit[2]
+        else:
+            raw_entries = None
+
+    if raw_entries is None:
+        raw_entries = _parse_file_raw(path, label, st)
+        with _FILE_PARSE_CACHE_LOCK:
+            if len(_FILE_PARSE_CACHE) > 256:
+                _FILE_PARSE_CACHE.clear()
+            _FILE_PARSE_CACHE[key] = (st.st_mtime_ns, st.st_size, raw_entries)
+
+    out: List[Dict[str, Any]] = []
+    for parsed, src_lbl, tail_txt, id_suf in raw_entries:
+        # Deep-copy mutable top-level fields popped during finalization (elapsed_points)
+        p_copy = dict(parsed)
+        p_copy["elapsed_points"] = list(parsed.get("elapsed_points", []))
+        out.append(_finalize_parsed_run(p_copy, path, src_lbl, tail_txt, st.st_mtime, now_s, id_suffix=id_suf))
+    return out
+
+
+def parse_file(path: Path, label: str, now_s: float) -> Optional[Dict[str, Any]]:
+    """Backwards-compatible single-run parser wrapper."""
+    items = parse_file_multi(path, label, now_s)
+    return items[0] if items else None
 
 
 def collect_runs(
@@ -1184,18 +2694,22 @@ def collect_runs(
 
     runs: List[Dict[str, Any]] = []
     for path, label in sources:
-        item = parse_file(path, label, now_s)
-        if item is not None:
-            runs.append(item)
+        runs.extend(parse_file_multi(path, label, now_s))
 
     runs.sort(key=lambda r: (0 if r["status"] == "live" else 1, -r["mtime_ms"]))
+    # Keep all live runs plus up to 50 most recent completed/idle runs so dropdown stays fast
+    live_runs = [r for r in runs if r["status"] == "live"]
+    other_runs = [r for r in runs if r["status"] != "live"][:50]
+    runs = live_runs + other_runs
     active = next((r for r in runs if r["id"] == selected_id), runs[0] if runs else None)
 
     summary_keys = (
         "id",
         "title",
         "kind",
+        "category",
         "kind_label",
+        "gpu",
         "status",
         "step",
         "total_steps",
@@ -1205,6 +2719,7 @@ def collect_runs(
         "source",
         "path",
         "headline",
+        "prs",
     )
     summaries = [{k: r[k] for k in summary_keys} for r in runs]
     return {
