@@ -381,6 +381,125 @@ html, body {
   color: var(--tm-success);
 }
 
+.kpi-value.tone-warn {
+  color: var(--tm-warning);
+}
+
+.chip-gpu {
+  display: inline-flex;
+  align-items: center;
+  padding: 1px 6px;
+  border-radius: 5px;
+  font-size: 10px;
+  font-weight: 700;
+  font-family: var(--tm-mono);
+  letter-spacing: 0.03em;
+  color: var(--tm-fg-muted);
+  background: var(--tm-surface-2);
+  border: 1px solid var(--tm-border);
+}
+
+.chip-gpu-high {
+  color: var(--c-1);
+  background: color-mix(in srgb, var(--c-1) 14%, transparent);
+  border-color: color-mix(in srgb, var(--c-1) 38%, transparent);
+}
+
+.filter-row {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
+}
+
+.filter-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 2px 7px;
+  border-radius: 999px;
+  border: 1px solid var(--tm-border);
+  background: var(--tm-card);
+  color: var(--tm-fg-muted);
+  font-size: 10.5px;
+  font-weight: 500;
+  cursor: pointer;
+}
+
+.filter-pill:hover {
+  color: var(--tm-fg);
+  background: var(--tm-surface-2);
+}
+
+.filter-pill.active {
+  color: var(--tm-fg);
+  background: color-mix(in srgb, var(--tm-primary) 16%, transparent);
+  border-color: color-mix(in srgb, var(--tm-primary) 45%, transparent);
+}
+
+.filter-pill.filter-live .filter-cnt {
+  color: var(--tm-success);
+}
+
+.filter-cnt {
+  font-family: var(--tm-mono);
+  font-size: 10px;
+  opacity: 0.8;
+}
+
+.pr-row,
+.health-row {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 5px;
+  align-items: center;
+}
+
+.pr-link {
+  display: inline-flex;
+  align-items: center;
+  padding: 1px 7px;
+  border-radius: 999px;
+  font-size: 10.5px;
+  font-weight: 600;
+  font-family: var(--tm-mono);
+  text-decoration: none;
+  color: var(--tm-primary);
+  background: color-mix(in srgb, var(--tm-primary) 12%, transparent);
+  border: 1px solid color-mix(in srgb, var(--tm-primary) 32%, transparent);
+}
+
+.pr-link:hover {
+  background: color-mix(in srgb, var(--tm-primary) 22%, transparent);
+}
+
+.health-pill {
+  display: inline-flex;
+  align-items: center;
+  padding: 1px 7px;
+  border-radius: 999px;
+  font-size: 10.5px;
+  font-family: var(--tm-mono);
+  border: 1px solid var(--tm-border);
+  background: var(--tm-surface-2);
+  color: var(--tm-fg-muted);
+  max-width: 100%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.health-pill.tone-good {
+  color: var(--tm-success);
+  background: color-mix(in srgb, var(--tm-success) 11%, transparent);
+  border-color: color-mix(in srgb, var(--tm-success) 30%, transparent);
+}
+
+.health-pill.tone-warn {
+  color: var(--tm-warning);
+  background: color-mix(in srgb, var(--tm-warning) 11%, transparent);
+  border-color: color-mix(in srgb, var(--tm-warning) 30%, transparent);
+}
+
 .kpi-sub {
   font-size: 11px;
   color: var(--tm-fg-muted);
