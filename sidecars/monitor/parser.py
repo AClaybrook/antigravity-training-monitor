@@ -2426,6 +2426,10 @@ def _parse_jsonl(text: str, path: Path, label: str, mtime: float) -> Optional[Di
 
 
 def _parse_generic_log(text: str, path: Path, label: str, mtime: float) -> Optional[Dict[str, Any]]:
+    metric_hints = (
+        "loss", "acc", "val", "eval", "score", "reward", "kl", "f1", "auc",
+        "elo", "mse", "mae", "bce", "wr", "ppl", "top1", "iou", "psnr", "sde",
+    )
     rows: List[Tuple[int, Optional[int], Dict[str, float]]] = []
     key_order: List[str] = []
     for ln in text.splitlines():
@@ -2438,9 +2442,8 @@ def _parse_generic_log(text: str, path: Path, label: str, mtime: float) -> Optio
         metrics: Dict[str, float] = {}
         for k, v, _pct in kvs:
             kl = k.lower()
-            if kl in ("step", "iter", "iteration", "epoch", "ep", "lr"):
-                if kl == "lr":
-                    continue
+            if kl in ("step", "iter", "iteration", "epoch", "ep", "lr") or k.isupper():
+                continue
             try:
                 metrics[k] = float(v)
             except ValueError:
@@ -2451,7 +2454,9 @@ def _parse_generic_log(text: str, path: Path, label: str, mtime: float) -> Optio
             continue
         rows.append((int(sm.group(1)), int(sm.group(2)) if sm.group(2) else None, metrics))
 
-    if len(rows) < 1 or not key_order:
+    distinct_steps = {st for st, _tot, _m in rows}
+    has_metric_key = any(any(h in k.lower() for h in metric_hints) for k in key_order)
+    if len(distinct_steps) < 2 or not key_order or not has_metric_key:
         return None
 
     last_step, total_steps, last_m = rows[-1]
@@ -2692,6 +2697,10 @@ def collect_runs(
         runs.extend(parse_file_multi(path, label, now_s))
 
     runs.sort(key=lambda r: (0 if r["status"] == "live" else 1, -r["mtime_ms"]))
+    # Keep all live runs plus up to 50 most recent completed/idle runs so dropdown stays fast
+    live_runs = [r for r in runs if r["status"] == "live"]
+    other_runs = [r for r in runs if r["status"] != "live"][:50]
+    runs = live_runs + other_runs
     active = next((r for r in runs if r["id"] == selected_id), runs[0] if runs else None)
 
     summary_keys = (
