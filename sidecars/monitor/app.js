@@ -10,6 +10,7 @@
     paused: false,
     filter: 'all',
     selectedRun: '',
+    userPinnedRun: false,
     secondaryId: '',
     hiddenSeries: new Set(),
     workspaces: [],
@@ -111,6 +112,7 @@
 
   function fmtX(val, xLabel) {
     if (xLabel === 'v') return `v${val}`;
+    if (xLabel === 'b') return `b${val}`;
     return String(val);
   }
 
@@ -126,8 +128,10 @@
   }
 
   async function apiGet(path) {
+    const sep = path.includes('?') ? '&' : '?';
+    const bustUrl = `${path}${sep}_t=${Date.now()}`;
     const f = window.sidecar?.fetch ? window.sidecar.fetch.bind(window.sidecar) : fetch;
-    const res = await f(path, { method: 'GET' });
+    const res = await f(bustUrl, { method: 'GET', cache: 'no-store' });
     if (!res.ok) throw new Error(`HTTP ${res.status}`);
     return res.json();
   }
@@ -167,9 +171,11 @@
     row.querySelectorAll('.filter-pill').forEach((btn) => {
       btn.addEventListener('click', () => {
         state.filter = btn.dataset.filter;
+        if (state.filter === 'live') state.userPinnedRun = false;
         const filtered = filterRuns(state.lastData?.runs || []);
         if (filtered.length && !filtered.some((r) => r.id === state.selectedRun)) {
           state.selectedRun = filtered[0].id;
+          state.userPinnedRun = false;
           state.hiddenSeries.clear();
           refresh();
         } else {
@@ -339,7 +345,7 @@
         );
       }
       if (!rows.length) return hideTip();
-      const xTitle = (xLabel === 'v' ? `Wave v${nearestX}` : `${xLabel} ${nearestX}`) + (hasBest ? ' · BEST' : '');
+      const xTitle = (xLabel === 'v' ? `Wave v${nearestX}` : xLabel === 'b' ? `Block b${nearestX}` : `${xLabel} ${nearestX}`) + (hasBest ? ' · BEST' : '');
       tooltip.innerHTML = `<div class="tooltip-title">${esc(xTitle)}</div>${rows.join('')}`;
       tooltip.classList.remove('hidden');
 
@@ -550,12 +556,28 @@
     }, targetMs);
   }
 
-  async function refresh() {
+  async function refresh(allowAutoSwitch = true) {
+    let hasLive = false;
     try {
       const qs = new URLSearchParams();
       if (state.selectedRun) qs.set('run', state.selectedRun);
       if (state.workspaces.length) qs.set('workspaces', state.workspaces.join(','));
-      const data = await apiGet(`/api/runs?${qs.toString()}`);
+      let data = await apiGet(`/api/runs?${qs.toString()}`);
+      const allRuns = data.runs || [];
+      hasLive = allRuns.some((r) => r.status === 'live');
+      if (state.userPinnedRun && state.selectedRun && !allRuns.some((r) => r.id === state.selectedRun)) {
+        state.userPinnedRun = false;
+      }
+      // Auto-follow newly started LIVE runs when user hasn't explicitly pinned a historical run
+      if (allowAutoSwitch && !state.userPinnedRun && hasLive && data.active?.status !== 'live') {
+        const filteredNow = filterRuns(allRuns);
+        const firstLive = filteredNow.find((r) => r.status === 'live');
+        if (firstLive && firstLive.id !== state.selectedRun) {
+          state.selectedRun = firstLive.id;
+          state.hiddenSeries.clear();
+          return refresh(false);
+        }
+      }
       state.lastData = data;
       if (data.error) {
         $('error-banner').textContent = data.error;
@@ -563,26 +585,28 @@
       } else {
         $('error-banner').classList.add('hidden');
       }
-      const allRuns = data.runs || [];
       renderFilters(allRuns);
       const filtered = filterRuns(allRuns);
       renderRunSelector(filtered, data.active);
       renderActive(filtered.length ? data.active : null);
-      $('poll-meta').textContent = new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', second: '2-digit' });
-      schedulePoll(allRuns.some((r) => r.status === 'live'));
+      const tsStr = new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', second: '2-digit' });
+      $('poll-meta').textContent = hasLive ? `Live · ${tsStr}` : tsStr;
     } catch (err) {
       $('error-banner').textContent = `Monitor poll error: ${err?.message || err}`;
       $('error-banner').classList.remove('hidden');
+    } finally {
+      schedulePoll(hasLive);
     }
   }
 
   $('run-select').addEventListener('change', (ev) => {
     state.selectedRun = ev.target.value;
+    state.userPinnedRun = true;
     state.hiddenSeries.clear();
-    refresh();
+    refresh(false);
   });
 
-  $('btn-refresh').addEventListener('click', () => refresh());
+  $('btn-refresh').addEventListener('click', () => refresh(true));
 
   $('btn-theme').addEventListener('click', () => {
     const next = document.documentElement.dataset.theme === 'dark' ? 'light' : 'dark';

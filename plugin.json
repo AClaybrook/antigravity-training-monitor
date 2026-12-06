@@ -1,8 +1,8 @@
 {
   "name": "training-monitor",
   "displayName": "Training Monitor",
-  "version": "2.0.0",
-  "description": "Live side-pane training monitor for Colab & local ML/RL runs — auto-discovers live Colab logs (including 2-on-1 combos), archived colab_log.md, Galcon Gen 6.5, Exoplanet Transit Hunt, AGI-GTOC, Orbit Wars, and metrics.jsonl with interactive curves and PR pills.",
+  "version": "2.1.0",
+  "description": "Live side-pane training monitor for Colab & local ML/RL runs — auto-discovers live Colab logs (including 2-on-1 combos), archived colab_log.md, Galcon Gen 7 & Gen 6.5, Exoplanet Transit Hunt, AGI-GTOC, Orbit Wars, and metrics.jsonl with interactive curves, auto-follow live runs, and 7-day history.",
   "repository": "https://github.com/AClaybrook/antigravity-training-monitor",
   "logo": "assets/logo.svg",
   "suggestedPrompts": [

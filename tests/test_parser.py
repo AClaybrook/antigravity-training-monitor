@@ -113,6 +113,26 @@ def test_all_log_formats() -> None:
             encoding="utf-8",
         )
 
+        # 6b. Live Colab Galcon Gen 7 PFSP self-play scratch log
+        (scratch_dir / "galcon_gen7_s3_20261206_141536.log").write_text(
+            "NVIDIA L4, 23034 MiB\n"
+            "==================== GEN 7 BLOCK 1 (gen7_b16) | elapsed=0.01h/2.90h | best_pure=1500.4 ====================\n"
+            "[gen7 selfplay] L=3 D=128 (788,786 params) | device=cuda | envs=128 x 240t | ppo_ep=3 bs=512 | lr=1.6e-04->4.0e-05 ent=0.0060->0.0015 | sp_frac=0.45 pool=8 wr=[15%..100%] | anchors=16 | start_iter=375 prior_games=38,880\n"
+            "[gen7 it  376] g=128 (tot= 39,008 |    178 g/m |   1529 env-t/s) len=231.3 snd/t=0.77 rdr/t=4.55 pfsp=51.4%(70) | pol=+0.037 val=0.194 kl=0.0281 cl=0.21 ent=1.53/0.26 lr=1.1e-04 (19.4s+23.9s)\n"
+            "[gen7 it  377] g=144 (tot= 39,152 |    176 g/m |   1615 env-t/s) len=225.6 snd/t=0.76 rdr/t=4.54 pfsp=48.6%(70) anc=5-0-11(31.2%) | pol=+0.024 val=0.224 kl=0.0292 cl=0.21 ent=1.51/0.25 lr=1.1e-04 (17.9s+24.3s) +snap#32\n"
+            "=== gen7_b16 Held-Out Results (42,272 total games) ===\n"
+            "| `pure_26r_40k` | **1463.9 +/- 72.4** | #7/15 | 63-0-97 (39.4%) | 7.9 ms/t | wafflenn:1-19 |\n"
+            "| `pure_26r_50k` | **1582.7 +/- 72.8** | #6/15 | 79-0-81 (49.4%) | 7.7 ms/t | waffle:11-9 |\n"
+            "| `pure_16r_40k` | **1078.1 +/- 43.3** | #10/27 | 41-2-85 (32.8%) | 6.3 ms/t | counter:9-7 |\n"
+            "| `search_26r_40k` | **1513.0 +/- 72.6** | #7/15 | 69-0-91 (43.1%) | 28.3 ms/t | counter:14-6 |\n"
+            "| `search_26r_50k` | **1635.2 +/- 73.2** | #5/15 | 86-0-74 (53.8%) | 28.9 ms/t | waffleopt:10-10 |\n"
+            "- **Health flags:** `opening_hole=True` (`wn t40 prod_d=-130`, `wo t30=-33`), `midgame_passive=False` (`wn mid rdr/t=0.92`), `eval_overfit=False`, `s16_dip=False`, `seed_gap(pure/search)=0.0/0.0`, `stagnation=0`\n"
+            "| `arena:wafflenn` | 1-0-15 (123t) | 29%/1.15/2.15 (opp 15%/1.07/0.97) | 59%/0.70/0.92 (opp 34%/0.96/0.99) | -1 | -130 (`-0.57`) | -106 |\n"
+            "| `arena:waffleopt` | 6-0-10 (134t) | 29%/1.17/1.78 (opp 7%/1.05/1.79) | 37%/0.61/1.32 (opp 12%/1.22/2.06) | +14 | -41 (`-0.24`) | -214 |\n"
+            "[telemetry] Pushed colab_gen7_telemetry (gen7_b16: NEW_BEST)\n",
+            encoding="utf-8",
+        )
+
         # 7. 2-on-1 Combo Colab log (demultiplexes into Exoplanet + AGI-GTOC sub-runs!)
         (scratch_dir / "combo_r9_gtoc_20261205_150000.log").write_text(
             "NVIDIA RTX PRO 6000 Blackwell Server Edition, 97887 MiB\n"
@@ -168,14 +188,43 @@ def test_all_log_formats() -> None:
             encoding="utf-8",
         )
 
-        # Unrelated noise log ignored
+        # Unrelated noise & pytest task logs must be ignored
         (task_dir / "task-noise.log").write_text("pytest 31 passed in 1.2s\n", encoding="utf-8")
+        (task_dir / "task-pytest-kv.log").write_text(
+            "pytest -q tests/test_galcon.py\n"
+            "step 1: val=0.50 loss=0.20\n"
+            "step 2: val=0.45 loss=0.18\n"
+            "10 passed, 64 deselected in 17.5s\n",
+            encoding="utf-8",
+        )
+        # Old (>7d) log must be hidden under default 7-day window, visible with max_age_days=14
+        old_log = scratch_dir / "old_gen65_20261120_000000.log"
+        old_log.write_text(
+            "NVIDIA L4, 23034 MiB\n"
+            "==================== WAVE v1 (1/2) | elapsed=0.1h/2.0h | work=1500.0/1600.0 | PR gate=1500.0/1600.0 ====================\n",
+            encoding="utf-8",
+        )
+        old_ts = time.time() - 10 * 86400.0
+        os.utime(old_log, (old_ts, old_ts))
 
         res = parser.collect_runs(app_data, [f"file://{ws}"])
         kinds = {}
         for r in res["runs"]:
             kinds.setdefault(r["kind"], []).append(r)
-        assert len(res["runs"]) == 10, f"Expected 10 runs (6 legacy + galcon_gen6 + 2 combo sub-runs + 1 exo archive), got {len(res['runs'])}: {[r['kind'] + ':' + r['title'] for r in res['runs']]}"
+        assert len(res["runs"]) == 11, f"Expected 11 runs (6 legacy + galcon_gen6 + galcon_gen7 + 2 combo sub-runs + 1 exo archive), got {len(res['runs'])}: {[r['kind'] + ':' + r['title'] for r in res['runs']]}"
+        # Verify 10-day-old run appears only when window expanded
+        res_14d = parser.collect_runs(app_data, [f"file://{ws}"], max_age_days=14)
+        assert len(res_14d["runs"]) == 12
+
+        # Verify Galcon Gen 7
+        g7 = kinds["galcon_gen7"][0]
+        assert g7["status"] == "live" and g7["gpu"] == "L4" and g7["category"] == "galcon"
+        assert "pure 1523.3" in g7["headline"] and "search 1574.1" in g7["headline"]
+        g7_detail = parser.collect_runs(app_data, [str(ws)], selected_id=g7["id"])["active"]
+        assert g7_detail["timing"]["last_roll_s"] == 17.9
+        assert any(s["id"] == "kl" for s in g7_detail["charts"]["secondary"])
+        assert any(s["id"] == "opening" for s in g7_detail["charts"]["secondary"])
+        assert any("t=20 wn -1 / wo +14" in h["label"] for h in g7_detail["health"])
 
         # Verify Galcon Gen 6.5
         g6 = kinds["galcon_gen6"][0]
@@ -242,7 +291,9 @@ def test_all_log_formats() -> None:
                     css = urllib.request.urlopen("http://127.0.0.1:18767/styles.css", timeout=1).read().decode("utf-8")
                     assert "color-scheme: dark;" in css and ".pr-link" in css
                     api_res = json.loads(urllib.request.urlopen("http://127.0.0.1:18767/api/runs", timeout=1).read().decode("utf-8"))
-                    assert len(api_res["runs"]) == 10
+                    assert len(api_res["runs"]) == 11
+                    api_14d = json.loads(urllib.request.urlopen("http://127.0.0.1:18767/api/runs?days=14", timeout=1).read().decode("utf-8"))
+                    assert len(api_14d["runs"]) == 12
                     break
                 except Exception:
                     time.sleep(0.1)

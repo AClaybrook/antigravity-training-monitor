@@ -1,6 +1,6 @@
-# Antigravity Training Monitor (v2.0)
+# Antigravity Training Monitor (v2.1)
 
-A zero-dependency, pure-Python Antigravity side-pane UI plugin that monitors live and archived Colab & local ML/RL training runs with interactive curves, diagnostics pills, GPU badges, clickable Draft PR links, and smart adaptive polling.
+A zero-dependency, pure-Python Antigravity side-pane UI plugin that monitors live and archived Colab & local ML/RL training runs (default 7-day history window) with interactive curves, diagnostics pills, GPU badges, clickable Draft PR links, and auto-follow live polling.
 
 ## Install / Update
 
