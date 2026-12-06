@@ -109,6 +109,45 @@ G6_END_RE = re.compile(
 )
 G6_CONFIG_RE = re.compile(r"Workers=(\d+)\s*\|\s*Device=(\S+)\s*\|\s*Batch=(\d+)\s*\|\s*Waves=(\d+)")
 
+# Galcon Gen 7 GPU-Batched PFSP Self-Play (galcon/gen7_train.py + notebooks/train_gen7_colab.ipynb)
+G7_BLOCK_RE = re.compile(
+    r"={5,}\s*GEN 7 BLOCK\s+(\d+)\s+\((gen7_b(\d+)|\S+)\)\s*\|\s*"
+    r"elapsed=([0-9.]+)h/([0-9.]+)h\s*\|\s*best_pure=([0-9.]+)"
+)
+G7_SP_HDR_RE = re.compile(
+    r"\[gen7 selfplay\]\s+L=(\d+)\s+D=(\d+)\s+\(([\d,]+)\s+params\).*?"
+    r"envs=(\d+)\s+x\s+(\d+)t.*?bs=(\d+).*?pool=(\d+).*?"
+    r"start_iter=(\d+)\s+prior_games=([\d,]+)"
+)
+G7_IT_RE = re.compile(
+    r"\[gen7 it\s+(\d+)\]\s+g=\s*(\d+)\s+\(tot=\s*([\d,]+)\s*\|\s*([0-9.]+)\s+g/m\s*\|\s*([0-9.]+)\s+env-t/s\)\s+"
+    r"len=([0-9.]+)\s+snd/t=([0-9.]+)\s+rdr/t=([0-9.]+)\s+pfsp=([0-9.]+)%\((\d+)\)"
+    r"(?:\s+anc=(\d+)-(\d+)-(\d+)\(\s*([0-9.]+)%\))?\s*\|\s*"
+    r"pol=([+-]?[0-9.]+)\s+val=([0-9.]+)\s+kl=([0-9.]+)\s+cl=([0-9.]+)\s+"
+    r"ent=([0-9.]+)/([0-9.]+)\s+lr=([0-9eE.+-]+)\s+\(([0-9.]+)s\+([0-9.]+)s\)"
+)
+G7_OPEN_RE = re.compile(
+    r"\[gen7 open\s+(\d+)/(\d+)\]\s+(\d+)-\s*(\d+)-\s*(\d+)\s+\(\s*([0-9.]+)%\)\s*\|\s*"
+    r"n=(\d+)\s+pol=([+-]?[0-9.]+)\s+kl=([0-9.]+)\s+ent=([0-9.]+)/([0-9.]+)\s+\(([0-9.]+)s\)"
+)
+G7_EVAL_HDR_RE = re.compile(r"===\s*(gen7_b(\d+))\s+Held-Out Results\s+\(([\d,]+)\s+total games\)\s*===")
+G7_EVAL_ROW_RE = re.compile(
+    r"^\|\s*`(pure_26r_40k|pure_26r_50k|pure_26nr_40k|pure_16r_40k|search_26r_40k|search_26r_50k)`\s*"
+    r"\|\s*\*\*([0-9.]+)\s*(?:±|\+/-)\s*([0-9.]+)\*\*\s*\|\s*#(\d+)/(\d+)\s*\|\s*(\d+-\d+-\d+)\s+\(([0-9.]+)%\)"
+)
+G7_LIVE_EVAL_RE = re.compile(
+    r"ours:(gen7_b(\d+))_(pure_26r_40k|pure_26r_50k|pure_26nr_40k|pure_16r_40k|search_26r_40k|search_26r_50k):\s*"
+    r"Elo\s+([0-9.]+)\s*(?:±|\+/-)\s*([0-9.]+)"
+)
+G7_DIAG_ROW_RE = re.compile(
+    r"^\|\s*`arena:(wafflenn|waffleopt)`\s*\|[^|]+\|[^|]+\|[^|]+\|\s*([+-]?\d+)\s*\|\s*([+-]?\d+).*?\|\s*([+-]?\d+)\s*\|"
+)
+G7_TELEMETRY_RE = re.compile(r"\[telemetry\]\s+Pushed\s+colab_gen7_telemetry\s+\((\S+):\s*([A-Z_]+)\)")
+G7_END_RE = re.compile(
+    r"===\s*Gen 7 Session Summary|\[stop\]\s+Stopping cleanly after block|"
+    r"Notebook finished \(exit=0\)"
+)
+
 # AGI-GTOC Multi-Wave GPU Search (gtocx)
 GTOC_WAVE_RE = re.compile(
     r"STARTING WAVE\s+v([\d.]+)/(\d+)\s*\((?:next publish slot v\d+,\s*)?seed=(\d+),\s*elapsed=([0-9.]+)h"
@@ -456,6 +495,592 @@ def _avg_timing(rows: List[Dict[str, Any]]) -> Optional[Dict[str, float]]:
 # ---------------------------------------------------------------------------
 # First-Class 2026 Parsers: Galcon Gen 6.5, AGI-GTOC, Exoplanet Transit Hunt
 # ---------------------------------------------------------------------------
+
+
+def _parse_galcon_gen7(text: str, path: Path, label: str, mtime: float) -> Optional[Dict[str, Any]]:
+    has_sig = bool(G7_BLOCK_RE.search(text) or G7_SP_HDR_RE.search(text) or G7_IT_RE.search(text))
+    if not has_sig:
+        return None
+
+    gpu = _detect_gpu_short(text)
+    scoped_prs = re.findall(r"\[pr\]\s+Opened Draft PR\s*->\s*(https://github\.com/\S+/pull/\d+)", text)
+    prs = (
+        sorted(set(scoped_prs), key=lambda u: int(u.rsplit("/", 1)[-1]))
+        if scoped_prs
+        else [u for u in _extract_prs(text) if "/galcon/" in u.lower()]
+    )
+
+    blocks: List[Dict[str, Any]] = []
+    cur_b: Optional[Dict[str, Any]] = None
+    iters: List[Dict[str, Any]] = []
+    init_best_pure: Optional[float] = None
+    max_hours: Optional[float] = None
+    cur_phase = "Initializing"
+    arch_str: Optional[str] = None
+    envs_str: Optional[str] = None
+    pool_size: Optional[int] = None
+    latest_health: Optional[Dict[str, Any]] = None
+    in_eval_table = False
+
+    def _ensure_block(b_num: int, tag: str, s_idx: int) -> Dict[str, Any]:
+        nonlocal cur_b
+        existing = next((b for b in blocks if b["tag"] == tag), None)
+        if existing is not None:
+            cur_b = existing
+            return existing
+        b: Dict[str, Any] = {
+            "b_num": b_num,
+            "tag": tag,
+            "s_idx": s_idx,
+            "elapsed_h": 0.0,
+            "total_games": 0,
+            "evals": {},
+            "pure_avg": None,
+            "search_avg": None,
+            "s16_elo": None,
+            "wn_t20": None,
+            "wn_t40": None,
+            "wo_t20": None,
+            "wo_t30": None,
+            "status": "running",
+            "pr": "",
+        }
+        blocks.append(b)
+        cur_b = b
+        return b
+
+    def _update_eval(blk: Dict[str, Any], suite: str, elo: float) -> None:
+        blk["evals"][suite] = elo
+        ev = blk["evals"]
+        if "pure_26r_40k" in ev and "pure_26r_50k" in ev:
+            blk["pure_avg"] = round(0.5 * (ev["pure_26r_40k"] + ev["pure_26r_50k"]), 1)
+        if "search_26r_40k" in ev and "search_26r_50k" in ev:
+            blk["search_avg"] = round(0.5 * (ev["search_26r_40k"] + ev["search_26r_50k"]), 1)
+        if "pure_16r_40k" in ev:
+            blk["s16_elo"] = ev["pure_16r_40k"]
+
+    for raw in text.splitlines():
+        ln = raw.strip()
+        if not ln:
+            continue
+
+        m_b = G7_BLOCK_RE.search(ln)
+        if m_b:
+            s_idx = int(m_b.group(1))
+            tag = m_b.group(2)
+            b_num = int(m_b.group(3)) if m_b.group(3) else s_idx
+            el_h, cap_h, bp = float(m_b.group(4)), float(m_b.group(5)), float(m_b.group(6))
+            if init_best_pure is None and bp > 0:
+                init_best_pure = bp
+            max_hours = cap_h
+            b = _ensure_block(b_num, tag, s_idx)
+            b["elapsed_h"] = el_h
+            cur_phase = f"{tag} · Self-play starting"
+            in_eval_table = False
+            continue
+
+        m_hdr = G7_SP_HDR_RE.search(ln)
+        if m_hdr:
+            arch_str = f"L{m_hdr.group(1)}/D{m_hdr.group(2)}"
+            envs_str = m_hdr.group(4)
+            pool_size = int(m_hdr.group(7))
+            continue
+
+        m_it = G7_IT_RE.search(ln)
+        if m_it:
+            it_n = int(m_it.group(1))
+            tot_g = int(m_it.group(3).replace(",", ""))
+            g_per_m = float(m_it.group(4))
+            env_ts = float(m_it.group(5))
+            snd_t = float(m_it.group(7))
+            rdr_t = float(m_it.group(8))
+            pfsp_wr = float(m_it.group(9))
+            anc_wr = float(m_it.group(14)) if m_it.group(14) is not None else None
+            pol = float(m_it.group(15))
+            val = float(m_it.group(16))
+            kl = float(m_it.group(17))
+            clip = float(m_it.group(18))
+            ent_a = float(m_it.group(19))
+            ent_s = float(m_it.group(20))
+            lr_s = m_it.group(21)
+            roll_s = float(m_it.group(22))
+            upd_s = float(m_it.group(23))
+            if "+snap#" in ln:
+                sm = re.search(r"\+snap#(\d+)", ln)
+                if sm:
+                    pool_size = min(24, max(pool_size or 0, int(sm.group(1))))
+            row = {
+                "iter": it_n,
+                "total_games": tot_g,
+                "g_per_m": g_per_m,
+                "env_ts": env_ts,
+                "snd_t": snd_t,
+                "rdr_t": rdr_t,
+                "pfsp_wr": pfsp_wr,
+                "anc_wr": anc_wr,
+                "pol": pol,
+                "val": val,
+                "kl": kl,
+                "clip": clip,
+                "ent_a": ent_a,
+                "ent_s": ent_s,
+                "lr": lr_s,
+                "roll_s": roll_s,
+                "upd_s": upd_s,
+                "dt_s": roll_s + upd_s,
+            }
+            iters.append(row)
+            if cur_b is not None:
+                cur_b["total_games"] = tot_g
+                cur_phase = f"{cur_b['tag']} · it {it_n} ({tot_g:,}g · {env_ts:.0f} env-t/s)"
+            else:
+                cur_phase = f"it {it_n} ({tot_g:,}g · {env_ts:.0f} env-t/s)"
+            continue
+
+        m_op = G7_OPEN_RE.search(ln)
+        if m_op:
+            if cur_b is not None:
+                cur_phase = f"{cur_b['tag']} · Opening specialist {m_op.group(1)}/{m_op.group(2)} ({m_op.group(6)}%)"
+            continue
+
+        if "scripts/eval_arena_elo.py" in ln and cur_b is not None:
+            sm = re.search(r"--label\s+\S+_(pure_26r_40k|pure_26r_50k|pure_16r_40k|search_26r_40k|search_26r_50k)", ln)
+            if sm:
+                cur_phase = f"{cur_b['tag']} · Eval {sm.group(1)}"
+            continue
+
+        m_le = G7_LIVE_EVAL_RE.search(ln)
+        if m_le:
+            tag, b_num, suite, elo = m_le.group(1), int(m_le.group(2)), m_le.group(3), float(m_le.group(4))
+            blk = _ensure_block(b_num, tag, len(blocks) + 1)
+            _update_eval(blk, suite, elo)
+            continue
+
+        m_eh = G7_EVAL_HDR_RE.search(ln)
+        if m_eh:
+            tag, b_num, tot_g = m_eh.group(1), int(m_eh.group(2)), int(m_eh.group(3).replace(",", ""))
+            blk = _ensure_block(b_num, tag, len(blocks) + 1)
+            blk["total_games"] = tot_g
+            cur_phase = f"{tag} · Held-Out Eval Complete"
+            in_eval_table = True
+            continue
+
+        if in_eval_table:
+            m_er = G7_EVAL_ROW_RE.match(ln)
+            if m_er and cur_b is not None:
+                _update_eval(cur_b, m_er.group(1), float(m_er.group(2)))
+                continue
+            if ln.startswith("$") or ln.startswith("###") or ln.startswith("["):
+                in_eval_table = False
+
+        m_hl = G6_HEALTH_RE.search(ln)
+        if m_hl:
+            latest_health = {
+                "opening_hole": m_hl.group(1) == "True",
+                "wn_t40": float(m_hl.group(2)),
+                "wo_t30": float(m_hl.group(3)),
+                "midgame_passive": m_hl.group(4) == "True",
+                "eval_overfit": m_hl.group(5) == "True",
+                "s16_dip": m_hl.group(6) == "True",
+                "stagnation": int(m_hl.group(7)),
+            }
+            if cur_b is not None:
+                cur_b["wn_t40"] = latest_health["wn_t40"]
+                cur_b["wo_t30"] = latest_health["wo_t30"]
+            continue
+
+        m_dr = G7_DIAG_ROW_RE.match(ln)
+        if m_dr and cur_b is not None:
+            opp, t20, t40 = m_dr.group(1), float(m_dr.group(2)), float(m_dr.group(3))
+            if opp == "wafflenn":
+                cur_b["wn_t20"] = t20
+                cur_b["wn_t40"] = t40
+            elif opp == "waffleopt":
+                cur_b["wo_t20"] = t20
+            continue
+
+        m_tel = G7_TELEMETRY_RE.search(ln)
+        if m_tel:
+            tag, st = m_tel.group(1), m_tel.group(2)
+            tgt = next((b for b in blocks if b["tag"] == tag), cur_b)
+            if tgt is not None:
+                tgt["status"] = st
+            continue
+
+        if "[pr] Opened Draft PR" in ln and cur_b is not None:
+            pr_m = PR_URL_RE.search(ln)
+            if pr_m:
+                cur_b["status"] = "PR_OPEN"
+                cur_b["pr"] = pr_m.group(0)
+            continue
+
+    is_done = bool(G7_END_RE.search(text) or CLEANUP_RE.search(text))
+    if is_done:
+        for b in blocks:
+            if b["status"] == "running" and b["pure_avg"] is not None:
+                b["status"] = "DONE"
+
+    # Elapsed & progress
+    m_clean = None
+    for m in CLEANUP_RE.finditer(text):
+        m_clean = m
+    elapsed_s: Optional[float] = None
+    if m_clean:
+        elapsed_s = float(m_clean.group(3))
+    elif blocks:
+        base_s = blocks[-1]["elapsed_h"] * 3600.0
+        # Add wall time of iterations in the active block since its block header
+        active_block_iters = [r["dt_s"] for r in iters[-25:]] if blocks[-1]["status"] == "running" else []
+        elapsed_s = base_s + sum(active_block_iters) if (base_s > 0 or active_block_iters) else None
+
+    last_it = iters[-1] if iters else None
+    eval_blocks = [b for b in blocks if b["pure_avg"] is not None]
+    best_pure_b = max(eval_blocks, key=lambda b: b["pure_avg"]) if eval_blocks else None
+    search_blocks = [b for b in eval_blocks if b["search_avg"] is not None]
+    best_search_b = max(search_blocks, key=lambda b: b["search_avg"]) if search_blocks else None
+    latest_eval_b = eval_blocks[-1] if eval_blocks else None
+
+    # Step & progress: track session iterations (0% -> 100% over session cap) for accurate ETA
+    if iters:
+        cur_step = len(iters)
+        step_label = "session it"
+        if is_done:
+            total_steps = cur_step
+        elif max_hours and elapsed_s and elapsed_s > 60 and cur_step >= 3:
+            sec_per_it = elapsed_s / max(1, cur_step)
+            total_steps = max(cur_step, int(round((max_hours * 3600.0) / max(10.0, sec_per_it))))
+        else:
+            total_steps = None
+    else:
+        cur_step = len(eval_blocks)
+        step_label = "block"
+        total_steps = cur_step if is_done and cur_step > 0 else None
+
+    elapsed_points: List[Tuple[int, float]] = []
+    if iters:
+        cum = 0.0
+        for idx_it, r in enumerate(iters, start=1):
+            cum += r["dt_s"]
+            elapsed_points.append((idx_it, cum))
+
+    # Primary chart: Held-Out Elo across blocks (or live PFSP & Anchor WR before Block 1 eval)
+    if eval_blocks:
+        prim_series = [
+            _make_series(
+                "pure_26r",
+                "Pure26 Avg",
+                [
+                    {"x": b["b_num"], "y": b["pure_avg"], "best": bool(best_pure_b and b["b_num"] == best_pure_b["b_num"])}
+                    for b in eval_blocks
+                ],
+                bold=True,
+            ),
+        ]
+        if search_blocks:
+            prim_series.append(
+                _make_series(
+                    "search_26r",
+                    "Search26 Avg",
+                    [
+                        {"x": b["b_num"], "y": b["search_avg"], "best": bool(best_search_b and b["b_num"] == best_search_b["b_num"])}
+                        for b in search_blocks
+                    ],
+                    bold=True,
+                )
+            )
+        p40 = [{"x": b["b_num"], "y": b["evals"]["pure_26r_40k"]} for b in eval_blocks if "pure_26r_40k" in b["evals"]]
+        p50 = [{"x": b["b_num"], "y": b["evals"]["pure_26r_50k"]} for b in eval_blocks if "pure_26r_50k" in b["evals"]]
+        if p40:
+            prim_series.append(_make_series("p40", "Pure 40k", p40))
+        if p50:
+            prim_series.append(_make_series("p50", "Pure 50k", p50))
+        primary_chart: Dict[str, Any] = {
+            "title": "Gen 7 Held-Out Calibrated Arena Elo (40k + 50k)",
+            "unit": "",
+            "x_label": "b",
+            "ref_line": init_best_pure,
+            "ref_label": "start best",
+            "series": prim_series,
+        }
+    else:
+        primary_chart = {
+            "title": "Live PFSP League & Anchor Win Rate (%)",
+            "unit": "%",
+            "x_label": "iter",
+            "y_min": 0,
+            "y_max": 100,
+            "ref_line": 50.0,
+            "ref_label": "50%",
+            "series": [
+                _make_series("pfsp_wr", "PFSP WR %", [{"x": r["iter"], "y": r["pfsp_wr"]} for r in iters], bold=True),
+                _make_series(
+                    "anc_wr",
+                    "Anchor WR %",
+                    [{"x": r["iter"], "y": r["anc_wr"]} for r in iters if r["anc_wr"] is not None],
+                ),
+            ],
+        }
+
+    # Secondary tabs (live-updating every ~40s iteration!)
+    secondary: List[Dict[str, Any]] = []
+    if iters:
+        secondary.append(
+            {
+                "id": "kl",
+                "label": "KL & Clip",
+                "title": "PPO Approx-KL & Clip Fraction (target_kl=0.03)",
+                "unit": "",
+                "x_label": "iter",
+                "ref_line": 0.03,
+                "ref_label": "target_kl",
+                "series": [
+                    _make_series("kl", "Approx KL", [{"x": r["iter"], "y": r["kl"]} for r in iters], bold=True),
+                    _make_series("clip", "Clip Frac", [{"x": r["iter"], "y": r["clip"]} for r in iters]),
+                ],
+            }
+        )
+        if eval_blocks:
+            secondary.append(
+                {
+                    "id": "wr",
+                    "label": "PFSP / Anc %",
+                    "title": "Live PFSP Snapshot & Algorithmic Anchor Win Rate (%)",
+                    "unit": "%",
+                    "x_label": "iter",
+                    "y_min": 0,
+                    "y_max": 100,
+                    "ref_line": 50.0,
+                    "ref_label": "50%",
+                    "series": [
+                        _make_series("pfsp_wr", "PFSP WR %", [{"x": r["iter"], "y": r["pfsp_wr"]} for r in iters], bold=True),
+                        _make_series(
+                            "anc_wr",
+                            "Anchor WR %",
+                            [{"x": r["iter"], "y": r["anc_wr"]} for r in iters if r["anc_wr"] is not None],
+                        ),
+                    ],
+                }
+            )
+        secondary.append(
+            {
+                "id": "val_ent",
+                "label": "Val & Ent",
+                "title": "Value Loss & Policy Entropy (Act / Sel)",
+                "unit": "",
+                "x_label": "iter",
+                "series": [
+                    _make_series("val", "Value Loss", [{"x": r["iter"], "y": r["val"]} for r in iters], bold=True),
+                    _make_series("ent_a", "Act Entropy", [{"x": r["iter"], "y": r["ent_a"]} for r in iters]),
+                    _make_series("ent_s", "Sel Entropy", [{"x": r["iter"], "y": r["ent_s"]} for r in iters]),
+                ],
+            }
+        )
+        secondary.append(
+            {
+                "id": "speed",
+                "label": "Speed / Tempo",
+                "title": "Rollout Throughput (env-t/s) & Redirects/Tick",
+                "unit": "",
+                "x_label": "iter",
+                "series": [
+                    _make_series("env_ts", "env-t/s", [{"x": r["iter"], "y": r["env_ts"]} for r in iters], bold=True),
+                ],
+            }
+        )
+    s16_pts = [{"x": b["b_num"], "y": b["s16_elo"]} for b in eval_blocks if b["s16_elo"] is not None]
+    if s16_pts:
+        secondary.append(
+            {
+                "id": "s16",
+                "label": "Standard16",
+                "title": "Standard16 Redir-ON Held-Out Elo (40k)",
+                "unit": "",
+                "x_label": "b",
+                "ref_line": 1100.0,
+                "ref_label": "1100",
+                "series": [_make_series("s16_elo", "Pure 16p Elo", s16_pts, bold=True)],
+            }
+        )
+    wn20 = [{"x": b["b_num"], "y": b["wn_t20"]} for b in blocks if b["wn_t20"] is not None]
+    wn40 = [{"x": b["b_num"], "y": b["wn_t40"]} for b in blocks if b["wn_t40"] is not None]
+    wo20 = [{"x": b["b_num"], "y": b["wo_t20"]} for b in blocks if b["wo_t20"] is not None]
+    if wn20 or wn40 or wo20:
+        secondary.append(
+            {
+                "id": "opening",
+                "label": "Opening Δ",
+                "title": "Opening Production Delta vs Wafflenn (t=20 / t=40) & Waffleopt (t=20)",
+                "unit": "",
+                "x_label": "b",
+                "ref_line": 0.0,
+                "ref_label": "even",
+                "series": [
+                    s
+                    for s in (
+                        _make_series("wn_t20", "wn t=20 Δ", wn20, bold=True) if wn20 else None,
+                        _make_series("wo_t20", "wo t=20 Δ", wo20) if wo20 else None,
+                        _make_series("wn_t40", "wn t=40 Δ", wn40) if wn40 else None,
+                    )
+                    if s is not None
+                ],
+            }
+        )
+
+    # KPIs
+    p_delta = (best_pure_b["pure_avg"] - init_best_pure) if (best_pure_b and init_best_pure is not None) else None
+    best_p_str = f"{best_pure_b['pure_avg']:.1f}" if best_pure_b else (f"{init_best_pure:.1f}" if init_best_pure else "—")
+    best_p_sub = (
+        f"{best_pure_b['tag']}"
+        + (f" ({p_delta:+.1f})" if p_delta is not None else "")
+        + (f" · 50k {best_pure_b['evals']['pure_26r_50k']:.1f}" if "pure_26r_50k" in best_pure_b["evals"] else "")
+        if best_pure_b
+        else "awaiting Block 1 eval"
+    )
+    if best_search_b:
+        s_gain = best_search_b["search_avg"] - (best_search_b["pure_avg"] or 0.0)
+        kpi2 = {
+            "label": "Best Search26 Elo",
+            "value": f"{best_search_b['search_avg']:.1f}",
+            "sub": f"{best_search_b['tag']} · {s_gain:+.1f} vs pure"
+            + (f" · 50k {best_search_b['evals']['search_26r_50k']:.1f}" if "search_26r_50k" in best_search_b["evals"] else ""),
+            "tone": "good" if s_gain > 0 else "neutral",
+        }
+    else:
+        kpi2 = {
+            "label": "Latest Std16 Elo",
+            "value": f"{latest_eval_b['s16_elo']:.1f}" if (latest_eval_b and latest_eval_b["s16_elo"] is not None) else "—",
+            "sub": latest_eval_b["tag"] if latest_eval_b else "16-planet ladder",
+            "tone": "neutral",
+        }
+
+    kpis = [
+        {
+            "label": "Best Pure26 Elo",
+            "value": best_p_str,
+            "sub": best_p_sub,
+            "tone": "good" if (p_delta is not None and p_delta > 0) else "neutral",
+        },
+        kpi2,
+        {
+            "label": "Total Games",
+            "value": f"{last_it['total_games']:,}" if last_it else "—",
+            "sub": f"it {last_it['iter']} · {last_it['env_ts']:.0f} env-t/s · {last_it['g_per_m']:.0f} g/m" if last_it else "starting",
+            "tone": "neutral",
+        },
+        {
+            "label": "PPO KL / Val",
+            "value": f"{last_it['kl']:.4f}" if last_it else "—",
+            "sub": f"val {last_it['val']:.3f} · cl {last_it['clip']:.2f} · lr {last_it['lr']}" if last_it else "—",
+            "tone": (
+                "good"
+                if (last_it and last_it["kl"] <= 0.032)
+                else ("warn" if (last_it and last_it["kl"] > 0.045) else "neutral")
+            ),
+        },
+    ]
+
+    # Health chips
+    health: List[Dict[str, str]] = []
+    diag_blk = next((b for b in reversed(blocks) if b["wn_t20"] is not None or b["wn_t40"] is not None), None)
+    if diag_blk and diag_blk["wn_t20"] is not None:
+        t20_lbl = f"t=20 wn {diag_blk['wn_t20']:+.0f}" + (f" / wo {diag_blk['wo_t20']:+.0f}" if diag_blk["wo_t20"] is not None else "")
+        health.append({"label": t20_lbl, "tone": "good" if diag_blk["wn_t20"] >= -10 else "neutral"})
+    if latest_health:
+        oh = latest_health["opening_hole"]
+        health.append({"label": f"t=40 wn {latest_health['wn_t40']:+.0f}", "tone": "warn" if oh else "good"})
+        health.append(
+            {
+                "label": f"midgame {'passive' if latest_health['midgame_passive'] else 'active'}",
+                "tone": "warn" if latest_health["midgame_passive"] else "good",
+            }
+        )
+        if latest_health["s16_dip"]:
+            health.append({"label": "s16_dip", "tone": "warn"})
+    if pool_size is not None:
+        health.append({"label": f"PFSP pool={pool_size}", "tone": "neutral"})
+
+    # Table: block scorecard when blocks evaluated, else live iterations
+    if eval_blocks:
+        table_cols = ["Block", "Games", "Pure26", "40k / 50k", "Search26", "Std16", "wn t20/40", "Status"]
+        table_rows = [
+            [
+                b["tag"],
+                f"{b['total_games']:,}" if b["total_games"] else "—",
+                f"{b['pure_avg']:.1f}" if b["pure_avg"] is not None else "—",
+                (
+                    f"{b['evals']['pure_26r_40k']:.0f} / {b['evals']['pure_26r_50k']:.0f}"
+                    if ("pure_26r_40k" in b["evals"] and "pure_26r_50k" in b["evals"])
+                    else "—"
+                ),
+                f"{b['search_avg']:.1f}" if b["search_avg"] is not None else "—",
+                f"{b['s16_elo']:.1f}" if b["s16_elo"] is not None else "—",
+                (
+                    f"{b['wn_t20']:+.0f} / {b['wn_t40']:+.0f}"
+                    if (b["wn_t20"] is not None and b["wn_t40"] is not None)
+                    else (f"— / {b['wn_t40']:+.0f}" if b["wn_t40"] is not None else "—")
+                ),
+                b["status"],
+            ]
+            for b in reversed(blocks[-15:])
+        ]
+    else:
+        table_cols = ["Iter", "Games", "env-t/s", "PFSP %", "Anc %", "KL", "Val", "LR"]
+        table_rows = [
+            [
+                str(r["iter"]),
+                f"{r['total_games']:,}",
+                f"{r['env_ts']:.0f}",
+                f"{r['pfsp_wr']:.1f}%",
+                f"{r['anc_wr']:.1f}%" if r["anc_wr"] is not None else "—",
+                f"{r['kl']:.4f}",
+                f"{r['val']:.3f}",
+                r["lr"],
+            ]
+            for r in reversed(iters[-15:])
+        ]
+
+    meta: Dict[str, str] = {}
+    if arch_str:
+        meta["arch"] = arch_str
+    if envs_str:
+        meta["envs"] = envs_str
+    if max_hours is not None:
+        meta["cap"] = f"{max_hours:.1f}h"
+    if blocks:
+        meta["blocks"] = f"{blocks[0]['tag']}..{blocks[-1]['tag']}"
+
+    headline_parts = []
+    if best_pure_b:
+        headline_parts.append(f"pure {best_pure_b['pure_avg']:.1f}")
+    if best_search_b:
+        headline_parts.append(f"search {best_search_b['search_avg']:.1f}")
+    if last_it:
+        headline_parts.append(f"{last_it['total_games']:,}g")
+    if prs:
+        headline_parts.append(f"{len(prs)} PR{'s' if len(prs) != 1 else ''}")
+
+    return {
+        "kind": "galcon_gen7",
+        "category": "galcon",
+        "kind_label": "Galcon Gen 7",
+        "title": f"Galcon Gen 7 · {Path(path).parent.name if path.name == 'colab_log.md' else path.stem}",
+        "gpu": gpu,
+        "prs": prs,
+        "health": health,
+        "step": cur_step,
+        "total_steps": total_steps,
+        "step_label": step_label,
+        "elapsed_s": elapsed_s,
+        "elapsed_points": elapsed_points,
+        "is_done": is_done,
+        "phase_note": None if is_done else cur_phase,
+        "meta": meta,
+        "timing": _avg_timing(iters),
+        "kpis": kpis,
+        "charts": {"primary": primary_chart, "secondary": secondary},
+        "table": {"columns": table_cols, "rows": table_rows},
+        "headline": " · ".join(headline_parts) if headline_parts else "running",
+    }
 
 
 def _parse_galcon_gen6(text: str, path: Path, label: str, mtime: float) -> Optional[Dict[str, Any]]:
@@ -2426,6 +3051,11 @@ def _parse_jsonl(text: str, path: Path, label: str, mtime: float) -> Optional[Di
 
 
 def _parse_generic_log(text: str, path: Path, label: str, mtime: float) -> Optional[Dict[str, Any]]:
+    # Skip non-training Antigravity shell/test task logs (e.g., pytest runs that happen to print key=val lines)
+    if ".system_generated/tasks" in str(path):
+        head_sample = text[:4096]
+        if any(tok in head_sample for tok in ("pytest", "passed,", "deselected in", "collected ", "FAILED tests/", "git ")):
+            return None
     metric_hints = (
         "loss", "acc", "val", "eval", "score", "reward", "kl", "f1", "auc",
         "elo", "mse", "mae", "bce", "wr", "ppl", "top1", "iou", "psnr", "sde",
@@ -2510,6 +3140,7 @@ def _parse_generic_log(text: str, path: Path, label: str, mtime: float) -> Optio
 
 
 PARSERS: List[Callable[[str, Path, str, float], Optional[Dict[str, Any]]]] = [
+    _parse_galcon_gen7,
     _parse_galcon_gen6,
     _parse_agi_gtoc,
     _parse_exoplanet,
@@ -2528,6 +3159,8 @@ def _pick_ordered_parsers(path: Path, text: str) -> List[Callable[[str, Path, st
         return [_parse_exoplanet] + [p for p in PARSERS if p is not _parse_exoplanet]
     if "gtoc" in hint:
         return [_parse_agi_gtoc] + [p for p in PARSERS if p is not _parse_agi_gtoc]
+    if "galcon_gen7" in hint or "gen7" in hint:
+        return [_parse_galcon_gen7] + [p for p in PARSERS if p is not _parse_galcon_gen7]
     if "galcon_gen6" in hint or "gen65" in hint:
         return [_parse_galcon_gen6] + [p for p in PARSERS if p is not _parse_galcon_gen6]
     return PARSERS
@@ -2685,7 +3318,7 @@ def collect_runs(
     app_data: Path,
     workspaces: List[str],
     selected_id: Optional[str] = None,
-    max_age_days: int = 14,
+    max_age_days: int = 7,
 ) -> Dict[str, Any]:
     """Scan logs and build the /api/runs JSON response payload."""
     now_s = time.time()
@@ -2696,7 +3329,8 @@ def collect_runs(
     for path, label in sources:
         runs.extend(parse_file_multi(path, label, now_s))
 
-    runs.sort(key=lambda r: (0 if r["status"] == "live" else 1, -r["mtime_ms"]))
+    # Prioritize live runs, then first-class parsers ahead of generic/idle task logs, then newest mtime
+    runs.sort(key=lambda r: (0 if r["status"] == "live" else 1, 0 if r["kind"] != "generic_log" else 1, -r["mtime_ms"]))
     # Keep all live runs plus up to 50 most recent completed/idle runs so dropdown stays fast
     live_runs = [r for r in runs if r["status"] == "live"]
     other_runs = [r for r in runs if r["status"] != "live"][:50]
@@ -2775,17 +3409,17 @@ def serve_standalone(port: int, app_data: Path, default_workspaces: List[str], m
         "/app.js": ("app.js", "application/javascript; charset=utf-8"),
     }
     cache_lock = threading.Lock()
-    cache: Dict[Tuple[Optional[str], Tuple[str, ...]], Tuple[float, bytes]] = {}
-    cache_ttl_s = 1.5
+    cache: Dict[Tuple[Optional[str], Tuple[str, ...], int], Tuple[float, bytes]] = {}
+    cache_ttl_s = 0.5
 
-    def get_runs_bytes(run_id: Optional[str], ws: List[str]) -> bytes:
-        key = (run_id, tuple(ws))
+    def get_runs_bytes(run_id: Optional[str], ws: List[str], days: int) -> bytes:
+        key = (run_id, tuple(ws), days)
         now = time.monotonic()
         with cache_lock:
             hit = cache.get(key)
             if hit is not None and (now - hit[0]) < cache_ttl_s:
                 return hit[1]
-        payload = json.dumps(collect_runs(app_data, ws, run_id, max_age_days)).encode("utf-8")
+        payload = json.dumps(collect_runs(app_data, ws, run_id, days)).encode("utf-8")
         with cache_lock:
             if len(cache) > 16:
                 cache.clear()
@@ -2830,14 +3464,18 @@ def serve_standalone(port: int, app_data: Path, default_workspaces: List[str], m
             if parsed.path == "/api/runs":
                 qs = parse_qs(parsed.query)
                 run_id = qs.get("run", [None])[0]
+                try:
+                    days = max(1, min(90, int(qs.get("days", [str(max_age_days)])[0])))
+                except ValueError:
+                    days = max_age_days
                 ws = qs.get("workspaces", []) + default_workspaces + _env_workspaces()
-                payload = get_runs_bytes(run_id, ws)
+                payload = get_runs_bytes(run_id, ws, days)
                 self._send(200, "application/json; charset=utf-8", payload, no_store=True)
                 return
             if parsed.path in files:
                 fname, ctype = files[parsed.path]
                 body = (static_dir / fname).read_bytes()
-                self._send(200, ctype, body)
+                self._send(200, ctype, body, no_store=True)
                 return
             self.send_error(404)
 
@@ -2854,7 +3492,7 @@ def main() -> int:
     ap.add_argument("--app-data", default=str(Path.home() / ".gemini" / "antigravity"))
     ap.add_argument("--workspaces", action="append", default=[])
     ap.add_argument("--run", default=None)
-    ap.add_argument("--max-age-days", type=int, default=14)
+    ap.add_argument("--max-age-days", type=int, default=7)
     ap.add_argument("--serve", type=int, default=0)
     args = ap.parse_args()
 
