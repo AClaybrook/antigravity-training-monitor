@@ -788,14 +788,8 @@ def _parse_galcon_gen7(text: str, path: Path, label: str, mtime: float) -> Optio
                     bold=True,
                 )
             )
-        p40 = [{"x": b["b_num"], "y": b["evals"]["pure_26r_40k"]} for b in eval_blocks if "pure_26r_40k" in b["evals"]]
-        p50 = [{"x": b["b_num"], "y": b["evals"]["pure_26r_50k"]} for b in eval_blocks if "pure_26r_50k" in b["evals"]]
-        if p40:
-            prim_series.append(_make_series("p40", "Pure 40k", p40))
-        if p50:
-            prim_series.append(_make_series("p50", "Pure 50k", p50))
         primary_chart: Dict[str, Any] = {
-            "title": "Gen 7 Held-Out Calibrated Arena Elo (40k + 50k)",
+            "title": "Gen 7 Held-Out Calibrated Arena Elo (20-Seed Avg)",
             "unit": "",
             "x_label": "b",
             "ref_line": init_best_pure,
@@ -932,7 +926,6 @@ def _parse_galcon_gen7(text: str, path: Path, label: str, mtime: float) -> Optio
     best_p_sub = (
         f"{best_pure_b['tag']}"
         + (f" ({p_delta:+.1f})" if p_delta is not None else "")
-        + (f" · 50k {best_pure_b['evals']['pure_26r_50k']:.1f}" if "pure_26r_50k" in best_pure_b["evals"] else "")
         if best_pure_b
         else "awaiting Block 1 eval"
     )
@@ -941,8 +934,7 @@ def _parse_galcon_gen7(text: str, path: Path, label: str, mtime: float) -> Optio
         kpi2 = {
             "label": "Best Search26 Elo",
             "value": f"{best_search_b['search_avg']:.1f}",
-            "sub": f"{best_search_b['tag']} · {s_gain:+.1f} vs pure"
-            + (f" · 50k {best_search_b['evals']['search_26r_50k']:.1f}" if "search_26r_50k" in best_search_b["evals"] else ""),
+            "sub": f"{best_search_b['tag']} · {s_gain:+.1f} vs pure",
             "tone": "good" if s_gain > 0 else "neutral",
         }
     else:
