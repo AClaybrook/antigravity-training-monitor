@@ -3,7 +3,7 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>Training Monitor</title>
+  <title>Training Monitor · TensorBoard View</title>
   <script src="/preload.js"></script>
   <link rel="stylesheet" href="/styles.css">
 </head>
@@ -36,7 +36,12 @@
       <div id="filter-row" class="filter-row hidden" role="tablist" aria-label="Filter training runs"></div>
 
       <div id="selector-wrap" class="selector-wrap hidden">
-        <select id="run-select" class="run-select" aria-label="Select training run"></select>
+        <div class="selector-row">
+          <select id="run-select" class="run-select" aria-label="Select training run"></select>
+          <select id="tb-compare" class="compare-select" aria-label="Compare against another run" title="Overlay a second run on the same charts (dashed lines)">
+            <option value="">+ Compare…</option>
+          </select>
+        </div>
         <div id="run-sub" class="run-sub"></div>
         <div id="pr-row" class="pr-row hidden"></div>
       </div>
@@ -62,34 +67,44 @@
 
       <section id="kpi-grid" class="kpi-grid"></section>
 
-      <section class="card chart-card">
-        <div class="chart-head">
-          <h2 id="primary-title" class="card-title">Primary Metric</h2>
-          <div id="primary-legend" class="legend"></div>
+      <section id="tb-bar" class="card tb-bar" aria-label="TensorBoard chart controls">
+        <div class="tb-row">
+          <div id="tb-groups" class="subtabs" role="tablist" aria-label="Metric sections"></div>
+          <div class="tb-toggles">
+            <button type="button" id="tb-logx" class="tb-chip" title="Switch horizontal axis to logarithmic scale (useful for scaling curves)">Log X</button>
+            <button type="button" id="tb-bench" class="tb-chip active" title="Show or hide benchmark target lines (e.g., WaffleOpt, Gen 6.5, WaffleNN)">Benchmarks</button>
+            <button type="button" id="tb-hints" class="tb-chip" title="Show plain-English explanations under every chart">? Explain</button>
+          </div>
         </div>
-        <div id="primary-chart" class="chart-box"></div>
+        <div class="tb-row tb-controls-row">
+          <label class="tb-control" title="Exponential moving average smoothing (TensorBoard style). Faint line = raw values; solid line = smoothed trend.">
+            <span class="tb-ctrl-lbl">Smooth <strong id="tb-smooth-val">0.60</strong></span>
+            <input id="tb-smooth" type="range" min="0" max="0.95" step="0.05" value="0.60" aria-label="Chart smoothing">
+          </label>
+          <label class="tb-control" title="Choose what the horizontal axis represents across all charts">
+            <span class="tb-ctrl-lbl">X-Axis</span>
+            <select id="tb-xaxis" class="tb-select" aria-label="Horizontal axis">
+              <option value="auto">Auto</option>
+              <option value="games">Games / Step</option>
+              <option value="seq">Block / Iter</option>
+              <option value="rel_h">Hours</option>
+            </select>
+          </label>
+          <input id="tb-filter" class="tb-search" type="search" placeholder="Filter charts or tags…" aria-label="Filter charts by name or tag">
+        </div>
       </section>
 
-      <section id="secondary-card" class="card chart-card hidden">
-        <div class="chart-head">
-          <div id="secondary-tabs" class="subtabs" role="tablist"></div>
-        </div>
-        <div class="chart-head">
-          <div id="secondary-sub" class="chart-sub"></div>
-          <div id="secondary-legend" class="legend"></div>
-        </div>
-        <div id="secondary-chart" class="chart-box"></div>
-      </section>
+      <section id="tb-grid" class="tb-grid" aria-label="Training scalar charts"></section>
 
       <details id="table-drawer" class="drawer" open>
-        <summary class="drawer-sum">Recent Steps <span id="table-count" class="drawer-meta"></span></summary>
+        <summary class="drawer-sum">Recent Checkpoints &amp; Steps <span id="table-count" class="drawer-meta"></span></summary>
         <div class="table-wrap">
           <table id="steps-table" class="steps-table"></table>
         </div>
       </details>
 
       <details id="tail-drawer" class="drawer">
-        <summary class="drawer-sum">Log Tail <span id="tail-path" class="drawer-meta"></span></summary>
+        <summary class="drawer-sum">Raw Log Tail <span id="tail-path" class="drawer-meta"></span></summary>
         <pre id="log-tail" class="log-tail"></pre>
       </details>
     </main>
@@ -97,8 +112,9 @@
     <section id="empty-state" class="empty-state hidden">
       <div class="empty-title">No training runs detected yet</div>
       <p class="empty-body">
-        Live Colab logs (<code>brain/*/scratch/*.log</code>, including 2-on-1 combos), archived <code>outputs/colab_*/colab_log.md</code>,
-        Galcon Gen 7 &amp; Gen 6.5, Exoplanet Transit Hunt, AGI-GTOC, Orbit Wars, and workspace <code>metrics.jsonl</code> runs (last 7 days) appear here automatically.
+        Live Colab logs (<code>brain/*/scratch/*.log</code>), native TensorBoard <code>events.out.tfevents.*</code> files,
+        archived <code>outputs/colab_*/colab_log.md</code>, Galcon Gen 7 &amp; Gen 6.5, Exoplanet Transit Hunt, AGI-GTOC,
+        Orbit Wars, and workspace <code>metrics.jsonl</code> runs (last 7 days) appear here automatically.
       </p>
       <div class="empty-tip">
         <div class="empty-tip-label">Or append to <code>metrics.jsonl</code> in your workspace:</div>
