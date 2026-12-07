@@ -773,6 +773,53 @@ def _decode_tfevents_scalars(paths: List[Path], max_bytes: int = 16 * 1024 * 102
     return series_map, first_wall, last_wall
 
 
+def _monotonize_tfevents_series(
+    pts_raw: List[Tuple[int, float, float]],
+) -> List[Tuple[int, int, float, float]]:
+    """Order TensorBoard scalar events chronologically and unwrap step rollbacks monotonically.
+
+    Returns ``[(eff_step, raw_step, value, wall_time), ...]`` with strictly non-decreasing
+    ``eff_step`` so checkpoint rollbacks continue forward in time instead of zig-zagging backward.
+    """
+    indexed = list(enumerate(pts_raw))
+    has_wall = any(wt > 0.0 for _, (_, _, wt) in indexed)
+    if has_wall:
+        indexed.sort(key=lambda item: (item[1][2] if item[1][2] > 0.0 else float("inf"), item[0]))
+
+    out: List[Tuple[int, int, float, float]] = []
+    prev_raw: Optional[int] = None
+    prev_eff = 0
+    offset = 0
+    last_pos_delta = 0
+
+    for _, (raw_st, val, wt) in indexed:
+        if prev_raw is None:
+            eff_st = raw_st
+            out.append((eff_st, raw_st, val, wt))
+            prev_raw = raw_st
+            prev_eff = eff_st
+            continue
+        if raw_st == prev_raw:
+            out[-1] = (prev_eff, raw_st, val, wt)
+            continue
+        if raw_st < prev_raw:
+            gap = last_pos_delta if last_pos_delta > 0 else 1
+            offset = (prev_eff + gap) - raw_st
+            eff_st = raw_st + offset
+        else:
+            delta = raw_st - prev_raw
+            if delta > 0:
+                last_pos_delta = delta
+            eff_st = raw_st + offset
+            if eff_st <= prev_eff:
+                eff_st = prev_eff + max(1, delta)
+                offset = eff_st - raw_st
+        out.append((eff_st, raw_st, val, wt))
+        prev_raw = raw_st
+        prev_eff = eff_st
+    return out
+
+
 def _parse_tfevents(path: Path, label: str, mtime: float) -> Optional[Dict[str, Any]]:
     """Parse native TensorBoard events.out.tfevents.* files into Training Monitor's unified format."""
     siblings = sorted(path.parent.glob("events.out.tfevents.*")) or [path]
@@ -784,23 +831,21 @@ def _parse_tfevents(path: Path, label: str, mtime: float) -> Optional[Dict[str, 
     all_steps: List[int] = []
     grouped: Dict[str, List[Tuple[str, List[Dict[str, Any]]]]] = OrderedDict()
     for tag, pts_raw in series_map.items():
-        pts_raw.sort(key=lambda t: (t[0], t[2]))
-        # Deduplicate repeated steps keeping latest wall_time
-        dedup: OrderedDict[int, Tuple[float, float]] = OrderedDict()
-        for st, val, wt in pts_raw:
-            dedup[st] = (val, wt)
-        pts = [
-            {
-                "x": st,
-                "games": st,
+        mono = _monotonize_tfevents_series(pts_raw)
+        pts: List[Dict[str, Any]] = []
+        for eff_st, raw_st, val, wt in mono:
+            pt: Dict[str, Any] = {
+                "x": eff_st,
+                "games": eff_st,
                 "rel_h": round(max(0.0, (wt - t0) / 3600.0), 3) if wt > 0 else 0.0,
                 "y": round(val, 6),
             }
-            for st, (val, wt) in dedup.items()
-        ]
+            if eff_st != raw_st:
+                pt["raw_games"] = raw_st
+            pts.append(pt)
+            all_steps.append(eff_st)
         if not pts:
             continue
-        all_steps.extend(dedup.keys())
         meta_t = TB_TAG_META.get(tag, {})
         grp = meta_t.get("group") or (tag.split("/", 1)[0].lower() if "/" in tag else "metrics")
         grouped.setdefault(grp, []).append((tag, pts))
@@ -948,21 +993,31 @@ def _g7_session_short_label(path: Path) -> str:
     return m.group(1) if m else name[:16]
 
 
+def _g7_session_num(tag: str) -> int:
+    m = re.match(r"^s(\d+)$", str(tag or "").strip(), re.IGNORECASE)
+    return int(m.group(1)) if m else 10**9
+
+
 def _stitch_galcon_gen7_runs(g7_runs: List[Dict[str, Any]], now_s: float) -> Optional[Dict[str, Any]]:
-    """Combine 2+ Galcon Gen 7 session runs into one continuous All-Sessions TensorBoard timeline."""
+    """Combine 2+ Galcon Gen 7 session runs into one continuous All-Sessions TensorBoard timeline.
+
+    Handles checkpoint rollbacks cleanly by applying a continuous monotonic cumulative-games and
+    iteration offset whenever a newer session reverts to an earlier step counter, while preserving
+    the original checkpoint count (``raw_games``) and annotating the rollback session divider.
+    """
     valid = [r for r in g7_runs if r.get("_g7_stitch") and (r["_g7_stitch"]["blocks"] or r["_g7_stitch"]["iters"])]
     if len(valid) < 2:
         return None
 
     def _sort_key(r: Dict[str, Any]) -> Tuple[int, int, int]:
         st = r["_g7_stitch"]
-        min_g = min((it["total_games"] for it in st["iters"]), default=10**9)
+        s_num = _g7_session_num(st.get("session_tag", ""))
         min_b = min((b["b_num"] for b in st["blocks"]), default=10**9)
-        return (min_b, min_g, r["mtime_ms"])
+        return (s_num, min_b, r["mtime_ms"])
 
     ordered = sorted(valid, key=_sort_key)
 
-    # Deduplicate overlapping blocks by b_num (prefer latest / evaluated copy) and accumulate continuous rel_h
+    # Deduplicate overlapping blocks by b_num (prefer latest / evaluated copy) and keep X monotonic across rollbacks
     merged_blocks_map: Dict[int, Dict[str, Any]] = {}
     merged_iters: List[Dict[str, Any]] = []
     iter_rel_h: List[float] = []
@@ -971,6 +1026,15 @@ def _stitch_galcon_gen7_runs(g7_runs: List[Dict[str, Any]], now_s: float) -> Opt
     all_prs: List[str] = []
     seen_iters: set[Tuple[int, int]] = set()
 
+    games_offset = 0
+    iter_offset = 0
+    prev_raw_games: Optional[int] = None
+    prev_eff_games = 0
+    prev_raw_iter: Optional[int] = None
+    prev_eff_iter = 0
+    reversion_count = 0
+    last_reverted_to: Optional[int] = None
+
     for idx_s, r in enumerate(ordered):
         st = r["_g7_stitch"]
         s_tag = st.get("session_tag") or f"s{idx_s + 1}"
@@ -978,37 +1042,106 @@ def _stitch_galcon_gen7_runs(g7_runs: List[Dict[str, Any]], now_s: float) -> Opt
         s_lbl = f"{s_tag} ({s_gpu})" if s_gpu else s_tag
         all_prs.extend(st.get("prs", []))
 
-        first_g = None
-        first_b = None
-        for b in st["blocks"]:
-            bn = int(b["b_num"])
-            if first_b is None:
-                first_b = bn
-            bc = dict(b)
-            bc["rel_h"] = round(cum_h + float(b.get("elapsed_h", 0.0)), 3)
-            prev = merged_blocks_map.get(bn)
-            if prev is None or (bc["pure_avg"] is not None and (prev["pure_avg"] is None or len(bc["evals"]) >= len(prev["evals"]))):
-                merged_blocks_map[bn] = bc
+        sess_reverted_to: Optional[int] = None
+        first_eff_g: Optional[int] = None
+        first_eff_it: Optional[int] = None
+        first_seq_b: Optional[int] = None
+        sess_raw_to_eff: Dict[int, int] = {}
+
+        # Block-only session fallback: detect rollback before projecting blocks
+        if not st["iters"]:
+            for b in st["blocks"]:
+                raw_bg0 = int(b.get("total_games") or 0)
+                if raw_bg0 > 0:
+                    if prev_raw_games is not None and raw_bg0 < prev_raw_games:
+                        base_raw_g = max(0, raw_bg0 - 1)
+                        games_offset = prev_eff_games - base_raw_g
+                        sess_reverted_to = base_raw_g
+                        reversion_count += 1
+                        last_reverted_to = base_raw_g
+                    break
 
         sess_iter_s = 0.0
         for it in st["iters"]:
-            key_it = (int(it["iter"]), int(it["total_games"]))
+            raw_g = int(it["total_games"])
+            raw_it = int(it["iter"])
+            g_inc = max(1, int(it.get("g", 0) or 192))
+            if prev_raw_games is not None and raw_g < prev_raw_games:
+                base_raw_g = max(0, raw_g - g_inc)
+                games_offset = prev_eff_games - base_raw_g
+                if sess_reverted_to is None:
+                    sess_reverted_to = base_raw_g
+                    reversion_count += 1
+                    last_reverted_to = base_raw_g
+            if prev_raw_iter is not None and raw_it <= prev_raw_iter:
+                iter_offset = prev_eff_iter - max(0, raw_it - 1)
+
+            eff_g = raw_g + games_offset
+            eff_it = raw_it + iter_offset
+            sess_raw_to_eff[raw_g] = eff_g
+            key_it = (eff_it, eff_g)
             if key_it in seen_iters:
                 continue
             seen_iters.add(key_it)
-            if first_g is None:
-                first_g = int(it["total_games"])
+            if first_eff_g is None:
+                first_eff_g = eff_g
+            if first_eff_it is None:
+                first_eff_it = eff_it
             sess_iter_s += float(it["dt_s"])
-            merged_iters.append(it)
+            itc = dict(it)
+            itc["raw_games"] = raw_g
+            itc["eff_games"] = eff_g
+            itc["raw_iter"] = raw_it
+            itc["eff_iter"] = eff_it
+            merged_iters.append(itc)
             iter_rel_h.append(round(cum_h + sess_iter_s / 3600.0, 3))
+            prev_raw_games = raw_g
+            prev_eff_games = eff_g
+            prev_raw_iter = raw_it
+            prev_eff_iter = eff_it
+
+        sess_games_offset = games_offset
+
+        for b in st["blocks"]:
+            bn = int(b["b_num"])
+            bc = dict(b)
+            raw_bg = int(b.get("total_games") or 0)
+            eff_bg = sess_raw_to_eff.get(raw_bg, raw_bg + sess_games_offset) if raw_bg > 0 else 0
+            bc["raw_games"] = raw_bg
+            bc["eff_games"] = eff_bg
+            bc["rel_h"] = round(cum_h + float(b.get("elapsed_h", 0.0)), 3)
+            bc["_session_idx"] = idx_s
+            prev = merged_blocks_map.get(bn)
+            # If a reverted session restarted block numbering from an already-used b_num, append monotonically
+            if prev is not None and prev.get("_session_idx") != idx_s and sess_reverted_to is not None:
+                seq_bn = max(merged_blocks_map) + 1
+                bc["seq_b_num"] = seq_bn
+                merged_blocks_map[seq_bn] = bc
+                if first_seq_b is None:
+                    first_seq_b = seq_bn
+            else:
+                bc["seq_b_num"] = bn
+                if first_seq_b is None:
+                    first_seq_b = bn
+                if prev is None or (bc["pure_avg"] is not None and (prev["pure_avg"] is None or len(bc["evals"]) >= len(prev["evals"]))):
+                    merged_blocks_map[bn] = bc
+            if raw_bg > 0:
+                if first_eff_g is None:
+                    first_eff_g = eff_bg
+                if prev_raw_games is None or eff_bg > prev_eff_games:
+                    prev_raw_games = raw_bg
+                    prev_eff_games = eff_bg
 
         if idx_s > 0:
+            m_lbl = f"{s_lbl} ↩{sess_reverted_to // 1000}k" if sess_reverted_to is not None else s_lbl
             session_markers.append(
                 {
-                    "label": s_lbl,
-                    "games": first_g,
-                    "block": first_b,
+                    "label": m_lbl,
+                    "games": first_eff_g,
+                    "iter": first_eff_it,
+                    "block": first_seq_b,
                     "rel_h": round(cum_h, 3),
+                    "reverted": sess_reverted_to is not None,
                 }
             )
         sess_dur_h = max(
@@ -1027,6 +1160,37 @@ def _stitch_galcon_gen7_runs(g7_runs: List[Dict[str, Any]], now_s: float) -> Opt
     last_it = merged_iters[-1] if merged_iters else None
     prs = sorted(set(all_prs), key=lambda u: int(u.rsplit("/", 1)[-1]))
 
+    def _blk_pt(b: Dict[str, Any], y_val: float, *, best: bool = False) -> Dict[str, Any]:
+        eff_g = int(b.get("eff_games") or 0)
+        raw_g = int(b.get("raw_games") or b.get("total_games") or 0)
+        seq_b = int(b.get("seq_b_num") or b["b_num"])
+        pt: Dict[str, Any] = {
+            "x": eff_g or seq_b,
+            "block": seq_b,
+            "games": eff_g,
+            "rel_h": b["rel_h"],
+            "y": y_val,
+        }
+        if best:
+            pt["best"] = True
+        if raw_g and eff_g and raw_g != eff_g:
+            pt["raw_games"] = raw_g
+        return pt
+
+    def _it_pt(r: Dict[str, Any], rel_h: float, y_val: float) -> Dict[str, Any]:
+        eff_g = int(r["eff_games"])
+        raw_g = int(r["raw_games"])
+        pt: Dict[str, Any] = {
+            "x": eff_g,
+            "iter": int(r["eff_iter"]),
+            "games": eff_g,
+            "rel_h": rel_h,
+            "y": y_val,
+        }
+        if raw_g != eff_g:
+            pt["raw_games"] = raw_g
+        return pt
+
     elo_ref_lines = [
         {"y": 1668.4, "label": "WaffleOpt (1668)", "optional": True},
         {"y": 1679.1, "label": "Gen 6.5 Pure (1679)", "optional": True},
@@ -1042,14 +1206,7 @@ def _stitch_galcon_gen7_runs(g7_runs: List[Dict[str, Any]], now_s: float) -> Opt
                 "pure_26r",
                 "Pure Neural Elo (26p)",
                 [
-                    {
-                        "x": b["total_games"] or b["b_num"],
-                        "block": b["b_num"],
-                        "games": b["total_games"],
-                        "rel_h": b["rel_h"],
-                        "y": b["pure_avg"],
-                        "best": bool(best_pure_b and b["b_num"] == best_pure_b["b_num"]),
-                    }
+                    _blk_pt(b, b["pure_avg"], best=bool(best_pure_b and b["seq_b_num"] == best_pure_b["seq_b_num"]))
                     for b in eval_blocks
                 ],
                 bold=True,
@@ -1061,14 +1218,7 @@ def _stitch_galcon_gen7_runs(g7_runs: List[Dict[str, Any]], now_s: float) -> Opt
                 "search_26r",
                 "Search Elo (26p, 1-step)",
                 [
-                    {
-                        "x": b["total_games"] or b["b_num"],
-                        "block": b["b_num"],
-                        "games": b["total_games"],
-                        "rel_h": b["rel_h"],
-                        "y": b["search_avg"],
-                        "best": bool(best_search_b and b["b_num"] == best_search_b["b_num"]),
-                    }
+                    _blk_pt(b, b["search_avg"], best=bool(best_search_b and b["seq_b_num"] == best_search_b["seq_b_num"]))
                     for b in search_blocks
                 ],
                 bold=True,
@@ -1090,11 +1240,7 @@ def _stitch_galcon_gen7_runs(g7_runs: List[Dict[str, Any]], now_s: float) -> Opt
     }
 
     secondary: List[Dict[str, Any]] = []
-    s16_pts = [
-        {"x": b["total_games"] or b["b_num"], "block": b["b_num"], "games": b["total_games"], "rel_h": b["rel_h"], "y": b["s16_elo"]}
-        for b in eval_blocks
-        if b["s16_elo"] is not None
-    ]
+    s16_pts = [_blk_pt(b, b["s16_elo"]) for b in eval_blocks if b["s16_elo"] is not None]
     if s16_pts:
         secondary.append(
             {
@@ -1143,13 +1289,13 @@ def _stitch_galcon_gen7_runs(g7_runs: List[Dict[str, Any]], now_s: float) -> Opt
                         _make_series(
                             "pfsp_wr",
                             "Self-Play Pool Win %",
-                            [{"x": r["total_games"], "iter": r["iter"], "games": r["total_games"], "rel_h": iter_rel_h[i], "y": r["pfsp_wr"]} for i, r in it_sample],
+                            [_it_pt(r, iter_rel_h[i], r["pfsp_wr"]) for i, r in it_sample],
                             bold=True,
                         ),
                         _make_series(
                             "anc_wr",
                             "Benchmark Bots Win %",
-                            [{"x": r["total_games"], "iter": r["iter"], "games": r["total_games"], "rel_h": iter_rel_h[i], "y": r["anc_wr"]} for i, r in it_sample if r["anc_wr"] is not None],
+                            [_it_pt(r, iter_rel_h[i], r["anc_wr"]) for i, r in it_sample if r["anc_wr"] is not None],
                         ),
                     ],
                 },
@@ -1170,13 +1316,13 @@ def _stitch_galcon_gen7_runs(g7_runs: List[Dict[str, Any]], now_s: float) -> Opt
                         _make_series(
                             "kl",
                             "Policy Shift (KL)",
-                            [{"x": r["total_games"], "iter": r["iter"], "games": r["total_games"], "rel_h": iter_rel_h[i], "y": r["kl"]} for i, r in it_sample],
+                            [_it_pt(r, iter_rel_h[i], r["kl"]) for i, r in it_sample],
                             bold=True,
                         ),
                         _make_series(
                             "clip",
                             "Clipped Updates",
-                            [{"x": r["total_games"], "iter": r["iter"], "games": r["total_games"], "rel_h": iter_rel_h[i], "y": r["clip"]} for i, r in it_sample],
+                            [_it_pt(r, iter_rel_h[i], r["clip"]) for i, r in it_sample],
                         ),
                     ],
                 },
@@ -1195,18 +1341,18 @@ def _stitch_galcon_gen7_runs(g7_runs: List[Dict[str, Any]], now_s: float) -> Opt
                         _make_series(
                             "val",
                             "Value Error (lower = better)",
-                            [{"x": r["total_games"], "iter": r["iter"], "games": r["total_games"], "rel_h": iter_rel_h[i], "y": r["val"]} for i, r in it_sample],
+                            [_it_pt(r, iter_rel_h[i], r["val"]) for i, r in it_sample],
                             bold=True,
                         ),
                         _make_series(
                             "ent_a",
                             "Target Exploration",
-                            [{"x": r["total_games"], "iter": r["iter"], "games": r["total_games"], "rel_h": iter_rel_h[i], "y": r["ent_a"]} for i, r in it_sample],
+                            [_it_pt(r, iter_rel_h[i], r["ent_a"]) for i, r in it_sample],
                         ),
                         _make_series(
                             "ent_s",
                             "Fleet Exploration",
-                            [{"x": r["total_games"], "iter": r["iter"], "games": r["total_games"], "rel_h": iter_rel_h[i], "y": r["ent_s"]} for i, r in it_sample],
+                            [_it_pt(r, iter_rel_h[i], r["ent_s"]) for i, r in it_sample],
                         ),
                     ],
                 },
@@ -1225,7 +1371,7 @@ def _stitch_galcon_gen7_runs(g7_runs: List[Dict[str, Any]], now_s: float) -> Opt
                         _make_series(
                             "g_per_m",
                             "Games / min",
-                            [{"x": r["total_games"], "iter": r["iter"], "games": r["total_games"], "rel_h": iter_rel_h[i], "y": r["g_per_m"]} for i, r in it_sample],
+                            [_it_pt(r, iter_rel_h[i], r["g_per_m"]) for i, r in it_sample],
                             bold=True,
                         ),
                     ],
@@ -1245,22 +1391,22 @@ def _stitch_galcon_gen7_runs(g7_runs: List[Dict[str, Any]], now_s: float) -> Opt
                         _make_series(
                             "roll_s",
                             "Game Rollout (sec)",
-                            [{"x": r["total_games"], "iter": r["iter"], "games": r["total_games"], "rel_h": iter_rel_h[i], "y": r["roll_s"]} for i, r in it_sample],
+                            [_it_pt(r, iter_rel_h[i], r["roll_s"]) for i, r in it_sample],
                             bold=True,
                         ),
                         _make_series(
                             "upd_s",
                             "GPU Update (sec)",
-                            [{"x": r["total_games"], "iter": r["iter"], "games": r["total_games"], "rel_h": iter_rel_h[i], "y": r["upd_s"]} for i, r in it_sample],
+                            [_it_pt(r, iter_rel_h[i], r["upd_s"]) for i, r in it_sample],
                         ),
                     ],
                 },
             ]
         )
 
-    wn20 = [{"x": b["total_games"] or b["b_num"], "block": b["b_num"], "games": b["total_games"], "rel_h": b["rel_h"], "y": b["wn_t20"]} for b in blocks if b["wn_t20"] is not None]
-    wn40 = [{"x": b["total_games"] or b["b_num"], "block": b["b_num"], "games": b["total_games"], "rel_h": b["rel_h"], "y": b["wn_t40"]} for b in blocks if b["wn_t40"] is not None]
-    wo20 = [{"x": b["total_games"] or b["b_num"], "block": b["b_num"], "games": b["total_games"], "rel_h": b["rel_h"], "y": b["wo_t20"]} for b in blocks if b["wo_t20"] is not None]
+    wn20 = [_blk_pt(b, b["wn_t20"]) for b in blocks if b["wn_t20"] is not None]
+    wn40 = [_blk_pt(b, b["wn_t40"]) for b in blocks if b["wn_t40"] is not None]
+    wo20 = [_blk_pt(b, b["wo_t20"]) for b in blocks if b["wo_t20"] is not None]
     if wn20 or wn40 or wo20:
         secondary.append(
             {
@@ -1290,27 +1436,33 @@ def _stitch_galcon_gen7_runs(g7_runs: List[Dict[str, Any]], now_s: float) -> Opt
 
     first_lbl = ordered[0]["_g7_stitch"].get("session_tag") or "s1"
     last_lbl = ordered[-1]["_g7_stitch"].get("session_tag") or f"s{len(ordered)}"
-    tot_g = last_it["total_games"] if last_it else (blocks[-1]["total_games"] if blocks else 0)
+    tot_g = int(last_it["eff_games"]) if last_it else (int(blocks[-1]["eff_games"]) if blocks else 0)
+    raw_tot_g = int(last_it["raw_games"]) if last_it else (int(blocks[-1]["raw_games"]) if blocks else 0)
+    tot_sub = (
+        f"ckpt {raw_tot_g:,}g (↩{last_reverted_to // 1000}k) · {len(ordered)} sessions · {cum_h:.1f}h"
+        if reversion_count > 0 and last_reverted_to is not None
+        else f"{len(ordered)} sessions · {cum_h:.1f}h total GPU time"
+    )
     kpis = [
         {
             "label": "Best Pure Elo (26p)",
             "value": f"{best_pure_b['pure_avg']:.1f}" if best_pure_b else "—",
-            "sub": f"{best_pure_b['tag']} ({best_pure_b['total_games']:,}g)" if best_pure_b else "—",
+            "sub": f"{best_pure_b['tag']} ({best_pure_b['raw_games']:,}g)" if best_pure_b else "—",
             "help": "Highest 20-game held-out rating across all sessions using the raw neural network alone.",
             "tone": "good" if best_pure_b and best_pure_b["pure_avg"] >= 1679.1 else "neutral",
         },
         {
             "label": "Best Search Elo (26p)",
             "value": f"{best_search_b['search_avg']:.1f}" if best_search_b else "—",
-            "sub": f"{best_search_b['tag']} ({best_search_b['total_games']:,}g)" if best_search_b else "—",
+            "sub": f"{best_search_b['tag']} ({best_search_b['raw_games']:,}g)" if best_search_b else "—",
             "help": "Highest 20-game held-out rating across all sessions with 1-step physics lookahead.",
             "tone": "good" if best_search_b and best_search_b["search_avg"] >= 1700.0 else "neutral",
         },
         {
             "label": "Total Games Played",
             "value": f"{tot_g:,}" if tot_g else "—",
-            "sub": f"{len(ordered)} sessions · {cum_h:.1f}h total GPU time",
-            "help": "Cumulative self-play & sparring games across all stitched Gen 7 sessions.",
+            "sub": tot_sub,
+            "help": "Cumulative self-play & sparring games across all stitched Gen 7 sessions (continuous across checkpoint rollbacks).",
             "tone": "neutral",
         },
         {
@@ -1335,7 +1487,11 @@ def _stitch_galcon_gen7_runs(g7_runs: List[Dict[str, Any]], now_s: float) -> Opt
     table_rows = [
         [
             b["tag"],
-            f"{b['total_games']:,}" if b["total_games"] else "—",
+            (
+                f"{b['eff_games']:,} (ckpt {b['raw_games']:,})"
+                if b["eff_games"] and b["raw_games"] and b["eff_games"] != b["raw_games"]
+                else (f"{b['raw_games']:,}" if b["raw_games"] else "—")
+            ),
             f"{b['pure_avg']:.1f}" if b["pure_avg"] is not None else "—",
             f"{b['search_avg']:.1f}" if b["search_avg"] is not None else "—",
             f"{b['s16_elo']:.1f}" if b["s16_elo"] is not None else "—",
@@ -1498,6 +1654,7 @@ def _parse_galcon_gen7(text: str, path: Path, label: str, mtime: float) -> Optio
                     pool_size = min(24, max(pool_size or 0, int(sm.group(1))))
             row = {
                 "iter": it_n,
+                "g": int(m_it.group(2)),
                 "total_games": tot_g,
                 "g_per_m": g_per_m,
                 "env_ts": env_ts,

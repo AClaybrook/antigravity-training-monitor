@@ -408,7 +408,100 @@ def test_tfevents_and_gen7_stitching() -> None:
         shutil.rmtree(tmp, ignore_errors=True)
 
 
+def test_step_reversion_monotonic_timeline() -> None:
+    tmp = Path(tempfile.mkdtemp(prefix="tm_revert_"))
+    try:
+        app_data = tmp / "app"
+        scratch_dir = app_data / "brain" / "33333333-3333-3333-3333-333333333333" / "scratch"
+        scratch_dir.mkdir(parents=True)
+        ws = tmp / "proj"
+        tb_dir = ws / "outputs" / "tb_revert"
+        tb_dir.mkdir(parents=True)
+
+        # 1. Native TensorBoard tfevents with a checkpoint rollback (10k -> 20k -> rollback to 12k -> 15k)
+        t0 = time.time() - 900.0
+        tb_bytes = (
+            _make_tfevent_record(10000, t0 + 0.0, "eval/pure_26r_avg", 1600.0)
+            + _make_tfevent_record(20000, t0 + 100.0, "eval/pure_26r_avg", 1640.0)
+            + _make_tfevent_record(12000, t0 + 200.0, "eval/pure_26r_avg", 1750.0)
+            + _make_tfevent_record(15000, t0 + 300.0, "eval/pure_26r_avg", 1795.0)
+        )
+        (tb_dir / "events.out.tfevents.1700000100.revert").write_bytes(tb_bytes)
+
+        # 2. Gen 7 multi-session rollback + continuation (s6 345k -> s7 rollback to 265.7k -> s8 continues cleanly)
+        (scratch_dir / "galcon_gen7_s6_20261207_035133.log").write_text(
+            "NVIDIA L4, 23034 MiB\n"
+            "==================== GEN 7 BLOCK 1 (gen7_b60) | elapsed=2.50h/2.90h | best_pure=1720.1 ====================\n"
+            "[gen7 it 1995] g=192 (tot=345,488 |    240 g/m |   1800 env-t/s) len=210.0 snd/t=0.55 rdr/t=2.50 pfsp=50.0%(106) | pol=+0.005 val=0.140 kl=0.0180 cl=0.09 ent=2.40/0.15 lr=4.0e-05 (15.0s+20.0s)\n"
+            "=== gen7_b60 Held-Out Results (345,488 total games) ===\n"
+            "| `pure_26r_40k` | **1630.0 +/- 72.0** | #5/15 | 70-0-90 (43.8%) | 3.0 ms/t | waffle:10-10 |\n"
+            "| `pure_26r_50k` | **1650.0 +/- 72.0** | #5/15 | 72-0-88 (45.0%) | 3.0 ms/t | waffle:11-9 |\n"
+            "=== Gen 7 Session Summary (2.90h) ===\n",
+            encoding="utf-8",
+        )
+        (scratch_dir / "galcon_gen7_s7_20261207_125321.log").write_text(
+            "NVIDIA A100-SXM4-40GB, 40960 MiB\n"
+            "==================== GEN 7 BLOCK 1 (gen7_b61) | elapsed=0.01h/2.90h | best_pure=1720.1 ====================\n"
+            "[gen7 it 1536] g=192 (tot=265,888 |    520 g/m |   2100 env-t/s) len=208.0 snd/t=0.78 rdr/t=3.30 pfsp=52.0%(106) | pol=-0.010 val=0.280 kl=0.0320 cl=0.14 ent=0.95/0.15 lr=8.6e-05 (19.0s+2.1s)\n"
+            "[gen7 it 1580] g=208 (tot=274,576 |    500 g/m |   1900 env-t/s) len=200.0 snd/t=0.75 rdr/t=3.10 pfsp=58.0%(106) | pol=-0.006 val=0.222 kl=0.0250 cl=0.12 ent=1.08/0.13 lr=8.6e-05 (21.0s+2.0s)\n"
+            "=== gen7_b61 Held-Out Results (274,576 total games) ===\n"
+            "| `pure_26r_40k` | **1703.7 +/- 74.1** | #4/15 | 76-0-84 (47.5%) | 8.4 ms/t | waffleopt:15-5 |\n"
+            "| `pure_26r_50k` | **1797.4 +/- 75.6** | #4/15 | 87-0-73 (54.4%) | 8.2 ms/t | waffleopt:14-6 |\n"
+            "=== Gen 7 Session Summary (2.90h) ===\n",
+            encoding="utf-8",
+        )
+        (scratch_dir / "galcon_gen7_s8_20261207_160000.log").write_text(
+            "NVIDIA A100-SXM4-40GB, 40960 MiB\n"
+            "==================== GEN 7 BLOCK 1 (gen7_b62) | elapsed=0.01h/2.90h | best_pure=1750.6 ====================\n"
+            "[gen7 it 1581] g=192 (tot=274,768 |    530 g/m |   2100 env-t/s) len=204.0 snd/t=0.77 rdr/t=3.20 pfsp=56.0%(106) | pol=-0.005 val=0.215 kl=0.0240 cl=0.11 ent=1.05/0.13 lr=8.4e-05 (19.0s+2.1s)\n"
+            "=== gen7_b62 Held-Out Results (274,768 total games) ===\n"
+            "| `pure_26r_40k` | **1740.0 +/- 74.0** | #4/15 | 80-0-80 (50.0%) | 8.3 ms/t | waffleopt:16-4 |\n"
+            "| `pure_26r_50k` | **1820.0 +/- 75.0** | #4/15 | 90-0-70 (56.3%) | 8.2 ms/t | waffleopt:16-4 |\n",
+            encoding="utf-8",
+        )
+
+        res = parser.collect_runs(app_data, [str(ws)], selected_id="galcon_gen7_all_sessions")
+        stitched = res["active"]
+        elo_pts = stitched["charts"]["primary"]["series"][0]["points"]
+        xs = [p["games"] for p in elo_pts]
+        # Must be strictly monotonic forward in time (no jump back from 345,488 to 274,576!)
+        assert xs == sorted(xs) and len(set(xs)) == 3, f"Non-monotonic Elo games: {xs}"
+        assert xs[0] == 345488
+        # s7 started from prior 265,696 (265,888 - 192) -> +8,880 games in b61 -> 345,488 + 8,880 = 354,368
+        assert xs[1] == 354368 and elo_pts[1]["raw_games"] == 274576
+        # s8 continued seamlessly from s7 (+192 games) -> 354,560 (keeping the same offset!)
+        assert xs[2] == 354560 and elo_pts[2]["raw_games"] == 274768
+
+        # Iteration series must also be strictly increasing in BOTH games and iter
+        wr_chart = next(c for c in stitched["charts"]["secondary"] if c["id"] == "wr")
+        it_pts = wr_chart["series"][0]["points"]
+        it_games = [p["games"] for p in it_pts]
+        it_iters = [p["iter"] for p in it_pts]
+        assert it_games == [345488, 345680, 354368, 354560], f"Unexpected iter games: {it_games}"
+        assert it_iters == [1995, 1996, 2040, 2041], f"Unexpected iter nums: {it_iters}"
+
+        # Session marker for s7 flags rollback cleanly at the continuation boundary (not back at 265k!)
+        markers = stitched["charts"]["primary"]["session_markers"]
+        assert len(markers) == 2
+        assert markers[0]["reverted"] is True and "↩265k" in markers[0]["label"]
+        assert markers[0]["games"] == 345680
+        assert markers[1]["reverted"] is False and markers[1]["games"] == 354560
+
+        # Verify TensorBoard tfevents rollback stayed chronological and strictly monotonic
+        tb_runs = [r for r in res["runs"] if r["kind"] == "tfevents"]
+        assert len(tb_runs) == 1
+        tb_det = parser.collect_runs(app_data, [str(ws)], selected_id=tb_runs[0]["id"])["active"]
+        tb_pts = tb_det["charts"]["primary"]["series"][0]["points"]
+        assert [p["y"] for p in tb_pts] == [1600.0, 1640.0, 1750.0, 1795.0]
+        assert [p["games"] for p in tb_pts] == [10000, 20000, 30000, 33000]
+        assert tb_pts[2]["raw_games"] == 12000 and tb_pts[3]["raw_games"] == 15000
+        print("STEP REVERSION MONOTONIC TIMELINE TESTS PASSED")
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+
+
 if __name__ == "__main__":
     test_manifests()
     test_all_log_formats()
     test_tfevents_and_gen7_stitching()
+    test_step_reversion_monotonic_timeline()
