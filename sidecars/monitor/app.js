@@ -191,7 +191,47 @@
     if (xLabel === 'games' && Number.isFinite(m.games) && m.games > 0) return m.games;
     if (xLabel === 'rel_h' && Number.isFinite(m.rel_h)) return m.rel_h;
     if ((xLabel === 'b' || xLabel === 'block') && Number.isFinite(m.block)) return m.block;
+    if (xLabel === 'iter' && Number.isFinite(m.iter)) return m.iter;
     return null;
+  }
+
+  /* Guarantee forward-monotonic X progression when a run reverts to an earlier checkpoint step */
+  function unwrapNonMonotonic(pts) {
+    if (pts.length <= 1) return pts;
+    let needsUnwrap = false;
+    for (let i = 1; i < pts.length; i++) {
+      if (pts[i].px < pts[i - 1].px) {
+        needsUnwrap = true;
+        break;
+      }
+    }
+    if (!needsUnwrap) return pts;
+    const out = [];
+    let prevRaw = pts[0].px;
+    let prevEff = pts[0].px;
+    let offset = 0;
+    let lastPosDelta = 0;
+    out.push({ ...pts[0] });
+    for (let i = 1; i < pts.length; i++) {
+      const p = pts[i];
+      const raw = p.px;
+      let eff;
+      if (raw < prevRaw) {
+        const gap = lastPosDelta > 0 ? lastPosDelta : 1;
+        offset = prevEff + gap - raw;
+        eff = raw + offset;
+      } else {
+        const delta = raw - prevRaw;
+        if (delta > 0) lastPosDelta = delta;
+        eff = raw + offset;
+      }
+      const next = { ...p, px: eff };
+      if (eff !== raw && !Number.isFinite(next.raw_games)) next.rawPx = raw;
+      out.push(next);
+      prevRaw = raw;
+      prevEff = eff;
+    }
+    return out;
   }
 
   function inferGroup(spec, isPrimary) {
@@ -337,9 +377,11 @@
     // Apply X-axis projection + TensorBoard EMA smoothing
     const smoothW = state.tbSmooth;
     const prepared = visible.map((s) => {
-      const mapped = s.points
-        .map((p) => ({ ...p, px: resolvePointX(p, state.tbXAxis, xLabel) }))
-        .filter((p) => Number.isFinite(p.px) && Number.isFinite(p.y));
+      const mapped = unwrapNonMonotonic(
+        s.points
+          .map((p) => ({ ...p, px: resolvePointX(p, state.tbXAxis, xLabel) }))
+          .filter((p) => Number.isFinite(p.px) && Number.isFinite(p.y))
+      );
       const useLogPts = state.tbLogX ? mapped.filter((p) => p.px > 0) : mapped;
       const pts = useLogPts.length ? useLogPts : mapped;
       // Apply smoothing smoothly (for short block curves <8 pts, reduce effective smoothing lightly unless slider high)
@@ -441,8 +483,10 @@
         if (mx == null || mx <= minX || mx >= maxX) continue;
         if (useLogX && mx <= 0) continue;
         const px = sx(mx).toFixed(1);
-        parts.push(`<line x1="${px}" y1="${pad.t}" x2="${px}" y2="${H - pad.b}" stroke="var(--tm-fg-muted)" stroke-opacity="0.28" stroke-width="1" stroke-dasharray="3 3"/>`);
-        parts.push(`<text x="${Number(px) + 3}" y="${pad.t + 9}" fill="var(--tm-fg-muted)" fill-opacity="0.72" font-size="8" font-family="var(--tm-mono)">${esc(m.label || '')}</text>`);
+        const mCol = m.reverted ? 'var(--tm-warning)' : 'var(--tm-fg-muted)';
+        const mOp = m.reverted ? '0.62' : '0.28';
+        parts.push(`<line x1="${px}" y1="${pad.t}" x2="${px}" y2="${H - pad.b}" stroke="${mCol}" stroke-opacity="${mOp}" stroke-width="1" stroke-dasharray="3 3"/>`);
+        parts.push(`<text x="${Number(px) + 3}" y="${pad.t + 9}" fill="${mCol}" fill-opacity="${m.reverted ? '0.92' : '0.72'}" font-size="8" font-family="var(--tm-mono)">${esc(m.label || '')}</text>`);
       }
     }
 
@@ -539,6 +583,7 @@
 
       const rows = [];
       let hasBest = false;
+      let rawCkptNote = '';
       for (const s of prepared) {
         // Find closest point in series within small window (handles compare overlays cleanly)
         let pt = s.pts.find((p) => p.px === nearestX);
@@ -555,6 +600,11 @@
         }
         if (!pt) continue;
         if (pt.best) hasBest = true;
+        if (!rawCkptNote && xLabel === 'games' && Number.isFinite(pt.raw_games) && pt.raw_games !== pt.px) {
+          rawCkptNote = ` (ckpt ${fmtX(pt.raw_games, 'games')})`;
+        } else if (!rawCkptNote && Number.isFinite(pt.rawPx) && pt.rawPx !== pt.px) {
+          rawCkptNote = ` (ckpt ${fmtX(pt.rawPx, xLabel)})`;
+        }
         const valText =
           s.effW > 0
             ? `${fmtNum(pt.syVal, unit)} <span style="opacity:0.65;font-weight:400">(raw ${fmtNum(pt.y, unit)})</span>`
@@ -564,7 +614,7 @@
         );
       }
       if (!rows.length) return hideTip();
-      const xTitle = fmtXTitle(nearestX, xLabel) + (hasBest ? ' · BEST' : '');
+      const xTitle = fmtXTitle(nearestX, xLabel) + rawCkptNote + (hasBest ? ' · BEST' : '');
       tooltip.innerHTML = `<div class="tooltip-title">${esc(xTitle)}</div>${rows.join('')}`;
       tooltip.classList.remove('hidden');
 
