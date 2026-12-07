@@ -222,6 +222,8 @@ def test_all_log_formats() -> None:
         assert "pure 1523.3" in g7["headline"] and "search 1574.1" in g7["headline"]
         g7_detail = parser.collect_runs(app_data, [str(ws)], selected_id=g7["id"])["active"]
         assert g7_detail["timing"]["last_roll_s"] == 17.9
+        prim_ids = [s["key"] for s in g7_detail["charts"]["primary"]["series"]]
+        assert prim_ids == ["pure_26r", "search_26r"], f"Expected clean Avg-only primary chart, got {prim_ids}"
         assert any(s["id"] == "kl" for s in g7_detail["charts"]["secondary"])
         assert any(s["id"] == "opening" for s in g7_detail["charts"]["secondary"])
         assert any("t=20 wn -1 / wo +14" in h["label"] for h in g7_detail["health"])
