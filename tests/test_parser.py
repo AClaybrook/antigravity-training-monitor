@@ -225,8 +225,11 @@ def test_all_log_formats() -> None:
         prim_ids = [s["key"] for s in g7_detail["charts"]["primary"]["series"]]
         assert prim_ids == ["pure_26r", "search_26r"], f"Expected clean Avg-only primary chart, got {prim_ids}"
         assert any(s["id"] == "kl" for s in g7_detail["charts"]["secondary"])
+        assert any(s["id"] == "step_time" for s in g7_detail["charts"]["secondary"])
         assert any(s["id"] == "opening" for s in g7_detail["charts"]["secondary"])
-        assert any("t=20 wn -1 / wo +14" in h["label"] for h in g7_detail["health"])
+        assert g7_detail["charts"]["primary"]["group"] == "eval"
+        assert g7_detail["charts"]["primary"]["help"]
+        assert any("WaffleNN -1 / WaffleOpt +14" in h["label"] for h in g7_detail["health"])
 
         # Verify Galcon Gen 6.5
         g6 = kinds["galcon_gen6"][0]
@@ -290,10 +293,15 @@ def test_all_log_formats() -> None:
 
                     html = urllib.request.urlopen("http://127.0.0.1:18767/?token=test", timeout=1).read().decode("utf-8")
                     assert "Training Monitor" in html and 'id="btn-theme"' in html and 'id="filter-row"' in html
+                    assert 'id="tb-bar"' in html and 'id="tb-grid"' in html and 'id="tb-smooth"' in html and 'id="tb-compare"' in html
                     css = urllib.request.urlopen("http://127.0.0.1:18767/styles.css", timeout=1).read().decode("utf-8")
-                    assert "color-scheme: dark;" in css and ".pr-link" in css
+                    assert "color-scheme: dark;" in css and ".pr-link" in css and ".tb-grid" in css
                     api_res = json.loads(urllib.request.urlopen("http://127.0.0.1:18767/api/runs", timeout=1).read().decode("utf-8"))
                     assert len(api_res["runs"]) == 11
+                    api_cmp = json.loads(
+                        urllib.request.urlopen(f"http://127.0.0.1:18767/api/runs?run={g7['id']}&compare={g6['id']}", timeout=1).read().decode("utf-8")
+                    )
+                    assert api_cmp["compare"] is not None and api_cmp["compare"]["id"] == g6["id"]
                     api_14d = json.loads(urllib.request.urlopen("http://127.0.0.1:18767/api/runs?days=14", timeout=1).read().decode("utf-8"))
                     assert len(api_14d["runs"]) == 12
                     break
@@ -310,6 +318,97 @@ def test_all_log_formats() -> None:
         shutil.rmtree(tmp, ignore_errors=True)
 
 
+def _encode_varint(v: int) -> bytes:
+    out = bytearray()
+    while True:
+        b = v & 0x7F
+        v >>= 7
+        if v:
+            out.append(b | 0x80)
+        else:
+            out.append(b)
+            return bytes(out)
+
+
+def _make_tfevent_record(step: int, wall_time: float, tag: str, value: float) -> bytes:
+    import struct
+
+    tag_b = tag.encode("utf-8")
+    # Summary.Value: field 1 = tag (wire 2), field 2 = simple_value (wire 5)
+    val_msg = b"\x0a" + _encode_varint(len(tag_b)) + tag_b + b"\x15" + struct.pack("<f", value)
+    # Summary: field 1 = value (wire 2)
+    sum_msg = b"\x0a" + _encode_varint(len(val_msg)) + val_msg
+    # Event: field 1 = wall_time (wire 1), field 2 = step (wire 0), field 5 = summary (wire 2)
+    ev_msg = (
+        b"\x09" + struct.pack("<d", wall_time)
+        + b"\x10" + _encode_varint(step)
+        + b"\x2a" + _encode_varint(len(sum_msg)) + sum_msg
+    )
+    return struct.pack("<QI", len(ev_msg), 0) + ev_msg + struct.pack("<I", 0)
+
+
+def test_tfevents_and_gen7_stitching() -> None:
+    tmp = Path(tempfile.mkdtemp(prefix="tm_tb_"))
+    try:
+        app_data = tmp / "app"
+        scratch_dir = app_data / "brain" / "22222222-2222-2222-2222-222222222222" / "scratch"
+        scratch_dir.mkdir(parents=True)
+        ws = tmp / "proj"
+        tb_dir = ws / "outputs" / "tb_gen7"
+        tb_dir.mkdir(parents=True)
+
+        # 1. Write native TensorBoard tfevents file
+        t0 = time.time() - 600.0
+        tb_bytes = (
+            _make_tfevent_record(10000, t0, "eval/pure_26r_avg", 1612.5)
+            + _make_tfevent_record(10000, t0 + 1.0, "eval/search_26r_avg", 1645.0)
+            + _make_tfevent_record(20000, t0 + 300.0, "eval/pure_26r_avg", 1711.5)
+            + _make_tfevent_record(20000, t0 + 301.0, "train/approx_kl", 0.0195)
+        )
+        (tb_dir / "events.out.tfevents.1700000000.test").write_bytes(tb_bytes)
+
+        # 2. Write two sequential Gen 7 sessions -> must auto-synthesize stitched All-Sessions run
+        (scratch_dir / "galcon_gen7_s3_20261206_140000.log").write_text(
+            "NVIDIA L4, 23034 MiB\n"
+            "==================== GEN 7 BLOCK 1 (gen7_b20) | elapsed=0.50h/2.90h | best_pure=1500.0 ====================\n"
+            "[gen7 it  500] g=128 (tot= 50,000 |    180 g/m |   1600 env-t/s) len=220.0 snd/t=0.55 rdr/t=2.50 pfsp=50.0%(70) | pol=+0.010 val=0.180 kl=0.0200 cl=0.10 ent=1.70/0.15 lr=6.0e-05 (15.0s+20.0s)\n"
+            "=== gen7_b20 Held-Out Results (50,000 total games) ===\n"
+            "| `pure_26r_40k` | **1580.0 +/- 72.0** | #6/15 | 70-0-90 (43.8%) | 3.0 ms/t | waffle:10-10 |\n"
+            "| `pure_26r_50k` | **1620.0 +/- 72.0** | #5/15 | 75-0-85 (46.9%) | 3.0 ms/t | waffle:12-8 |\n"
+            "=== Gen 7 Session Summary (2.80h) ===\n",
+            encoding="utf-8",
+        )
+        (scratch_dir / "galcon_gen7_s4_20261206_180000.log").write_text(
+            "NVIDIA RTX PRO 6000 Blackwell Server Edition, 97887 MiB\n"
+            "==================== GEN 7 BLOCK 1 (gen7_b30) | elapsed=0.40h/2.90h | best_pure=1600.0 ====================\n"
+            "[gen7 it  900] g=192 (tot= 120,000 |    800 g/m |   7000 env-t/s) len=225.0 snd/t=0.50 rdr/t=2.80 pfsp=49.0%(106) | pol=-0.005 val=0.150 kl=0.0180 cl=0.08 ent=1.85/0.12 lr=4.5e-05 (6.0s+7.0s)\n"
+            "=== gen7_b30 Held-Out Results (120,000 total games) ===\n"
+            "| `pure_26r_40k` | **1680.0 +/- 72.0** | #4/15 | 80-0-80 (50.0%) | 2.4 ms/t | waffleopt:14-6 |\n"
+            "| `pure_26r_50k` | **1740.0 +/- 72.0** | #4/15 | 86-0-74 (53.8%) | 2.4 ms/t | waffleopt:16-4 |\n",
+            encoding="utf-8",
+        )
+
+        res = parser.collect_runs(app_data, [str(ws)])
+        ids = [r["id"] for r in res["runs"]]
+        assert "galcon_gen7_all_sessions" in ids, f"Missing stitched Gen 7 run in {ids}"
+        stitched = parser.collect_runs(app_data, [str(ws)], selected_id="galcon_gen7_all_sessions")["active"]
+        assert stitched["status"] == "live" and stitched["gpu"] == "G4"
+        pts = stitched["charts"]["primary"]["series"][0]["points"]
+        assert [p["games"] for p in pts] == [50000, 120000]
+        assert len(stitched["charts"]["primary"]["session_markers"]) == 1
+
+        tb_runs = [r for r in res["runs"] if r["kind"] == "tfevents"]
+        assert len(tb_runs) == 1, f"Expected 1 tfevents run, got {tb_runs}"
+        tb_det = parser.collect_runs(app_data, [str(ws)], selected_id=tb_runs[0]["id"])["active"]
+        assert tb_det["charts"]["primary"]["tag"] == "eval/arena_elo_26p"
+        assert tb_det["charts"]["primary"]["series"][0]["points"][-1]["y"] == 1711.5
+        assert any(c["tag"] == "train/approx_kl" for c in tb_det["charts"]["secondary"])
+        print("TFEVENTS + GEN7 STITCHING TESTS PASSED")
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+
+
 if __name__ == "__main__":
     test_manifests()
     test_all_log_formats()
+    test_tfevents_and_gen7_stitching()

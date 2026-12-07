@@ -13,6 +13,7 @@ import os
 from pathlib import Path
 import re
 import statistics
+import struct
 import sys
 import threading
 import time
@@ -363,14 +364,15 @@ def _discover_sources(app_data: Path, workspace_paths: List[Path], max_age_days:
             if p.is_dir():
                 brain_roots.append(p)
 
-    # 1. Live Colab job logs in brain/*/scratch/*.log + background task logs + scratch metrics.jsonl
+    # 1. Live Colab job logs in brain/*/scratch/*.log + background task logs + scratch metrics.jsonl + tfevents
     for broot in brain_roots:
         for pat in (
             "*/scratch/*.log",
             "*/.system_generated/tasks/*.log",
             "*/scratch/*metrics*.jsonl",
+            "*/scratch/**/events.out.tfevents.*",
         ):
-            for m in glob.glob(str(broot / pat)):
+            for m in glob.glob(str(broot / pat), recursive="**" in pat):
                 p = Path(m)
                 if p.name in ("coordinator.log",):
                     continue
@@ -380,7 +382,9 @@ def _discover_sources(app_data: Path, workspace_paths: List[Path], max_age_days:
                     continue
                 if st.st_mtime >= cutoff and st.st_size > 0:
                     conv_id = p.parts[len(broot.parts)] if len(p.parts) > len(broot.parts) else ""
-                    if p.parent.name == "scratch":
+                    if "events.out.tfevents." in p.name:
+                        label = f"tb/{p.parent.name}"
+                    elif p.parent.name == "scratch":
                         label = f"colab/{p.name}"
                         stem = _run_stem_key(p)
                         if stem:
@@ -389,8 +393,9 @@ def _discover_sources(app_data: Path, workspace_paths: List[Path], max_age_days:
                         label = f"{p.name}" + (f" ({conv_id[:8]})" if conv_id else "")
                     found[str(p.resolve())] = (p, label)
 
-    # 2. Fast targeted scan of workspace outputs/colab_*/colab_log.md + shallow metrics.jsonl
+    # 2. Fast targeted scan of workspace outputs/colab_*/colab_log.md + shallow metrics.jsonl + tfevents
     jsonl_names = {"metrics.jsonl", "train_metrics.jsonl"}
+    tb_dirs_seen: Dict[str, Tuple[float, Path, str]] = {}
     ws_count = 0
     for wroot in workspace_paths:
         # Targeted glob for Colab archive logs at depth 1 or 2 (avoids slow deep os.walk over multi-repo roots)
@@ -412,14 +417,16 @@ def _discover_sources(app_data: Path, workspace_paths: List[Path], max_age_days:
             if ws_count >= 80:
                 break
 
-        # Shallow walk (depth <= 2) for workspace metrics.jsonl files
+        # Shallow walk (depth <= 3) for workspace metrics.jsonl and TensorBoard events.out.tfevents.* files
         for cur, dirs, files in os.walk(wroot):
             rel_depth = len(Path(cur).relative_to(wroot).parts) if cur != str(wroot) else 0
             dirs[:] = [d for d in dirs if d not in SKIP_DIRS and not d.startswith(".")]
-            if rel_depth >= 2:
+            if rel_depth >= 3:
                 dirs[:] = []
             for fname in files:
                 if fname in jsonl_names or fname.endswith(".metrics.jsonl"):
+                    if rel_depth > 2:
+                        continue
                     p = Path(cur) / fname
                     try:
                         st = p.stat()
@@ -431,8 +438,22 @@ def _discover_sources(app_data: Path, workspace_paths: List[Path], max_age_days:
                         ws_count += 1
                         if ws_count >= 80:
                             break
+                elif "events.out.tfevents." in fname:
+                    p = Path(cur) / fname
+                    try:
+                        st = p.stat()
+                    except OSError:
+                        continue
+                    if st.st_mtime >= cutoff and st.st_size > 0:
+                        dkey = str(p.parent.resolve())
+                        rel_dir = str(p.parent.relative_to(wroot))
+                        prev = tb_dirs_seen.get(dkey)
+                        if prev is None or st.st_mtime > prev[0]:
+                            tb_dirs_seen[dkey] = (st.st_mtime, p, f"tb/{wroot.name}/{rel_dir}")
             if ws_count >= 80:
                 break
+    for _mt, p, lbl in tb_dirs_seen.values():
+        found[str(p.resolve())] = (p, lbl)
     return list(found.values())
 
 
@@ -477,6 +498,430 @@ def _make_series(key: str, label: str, points: List[Dict[str, Any]], bold: bool 
     return {"key": key, "label": label, "bold": bold, "points": points}
 
 
+# Plain-English glossary for TensorBoard scalar tags (used by both native tfevents and log parsers)
+TB_TAG_META: Dict[str, Dict[str, str]] = {
+    "eval/pure_26r_avg": {
+        "group": "eval",
+        "title": "Pure Neural Elo (26-Planet)",
+        "label": "Pure Neural Elo",
+        "help": "Held-out 20-game tournament rating using the raw neural network alone (~2 ms/turn). Higher is better.",
+        "direction": "higher",
+    },
+    "eval/search_26r_avg": {
+        "group": "eval",
+        "title": "Search Elo (26-Planet, 1-Step)",
+        "label": "Search Elo (1-step)",
+        "help": "Held-out 20-game rating adding 1-step physics lookahead scored by the neural value head. Higher is better.",
+        "direction": "higher",
+    },
+    "eval/pure_16r": {
+        "group": "eval",
+        "title": "Generalization Rating (16-Planet Elo)",
+        "label": "Pure Neural Elo (16p)",
+        "help": "Held-out rating on smaller 16-planet maps to verify the bot generalizes beyond 26-planet layouts. Higher is better.",
+        "direction": "higher",
+    },
+    "eval/search_lift": {
+        "group": "eval",
+        "title": "Search Gain over Pure Neural (Elo)",
+        "label": "Search Lift (+Elo)",
+        "help": "Extra Elo gained by 1-step lookahead over raw policy. Positive values confirm the value head accurately scores positions.",
+        "direction": "higher",
+    },
+    "train/approx_kl": {
+        "group": "train",
+        "title": "Policy Update Shift (KL Divergence)",
+        "label": "Policy Shift (KL)",
+        "help": "How much the bot's decisions changed in one update. Healthy range is 0.015–0.030; above 0.045 triggers an automatic safety brake.",
+        "direction": "target",
+    },
+    "train/clip_frac": {
+        "group": "train",
+        "title": "Clipped Policy Updates",
+        "label": "Clipped Fraction",
+        "help": "Fraction of training transitions whose update hit the PPO safety clip bound. Healthy range is 0.05–0.20.",
+        "direction": "target",
+    },
+    "train/value_loss": {
+        "group": "train",
+        "title": "Win-Predictor Error (Value Loss)",
+        "label": "Value Error",
+        "help": "How accurately the network predicts who will win from a given board state. Lower is better.",
+        "direction": "lower",
+    },
+    "train/policy_loss": {
+        "group": "train",
+        "title": "Policy Objective Loss",
+        "label": "Policy Loss",
+        "help": "PPO clipped surrogate policy loss (fluctuates near zero as self-play opponents adapt).",
+        "direction": "target",
+    },
+    "train/ent_act": {
+        "group": "train",
+        "title": "Target Selection Exploration (Entropy)",
+        "label": "Target Exploration",
+        "help": "Variety of planets the bot considers targeting. Dropping near zero means the bot got locked into rigid habits.",
+        "direction": "target",
+    },
+    "train/ent_sel": {
+        "group": "train",
+        "title": "Fleet Selection Exploration (Entropy)",
+        "label": "Fleet Exploration",
+        "help": "Variety of source planets and fleets chosen to send/redirect.",
+        "direction": "target",
+    },
+    "train/lr": {
+        "group": "train",
+        "title": "Learning Rate",
+        "label": "Learning Rate",
+        "help": "Optimizer step size along the cosine decay schedule.",
+        "direction": "target",
+    },
+    "train/early_stop": {
+        "group": "train",
+        "title": "KL Safety Brake Triggers",
+        "label": "Early Stop",
+        "help": "1 when an update stopped early because policy shift exceeded 1.5x target KL; 0 during normal updates.",
+        "direction": "lower",
+    },
+    "league/pfsp_wr": {
+        "group": "league",
+        "title": "Win Rate vs Self-Play Pool (%)",
+        "label": "Self-Play Pool Win %",
+        "help": "Win rate against past snapshots of itself. Healthy range is 45–55% because the league prioritizes tough past versions.",
+        "direction": "target",
+    },
+    "league/anchor_wr": {
+        "group": "league",
+        "title": "Win Rate vs Benchmark Bots (%)",
+        "label": "Benchmark Bots Win %",
+        "help": "Win rate against fixed sparring bots (WaffleOpt, Waffle, Sparkyn, Hivemind, Gen 6.5). Higher is better.",
+        "direction": "higher",
+    },
+    "league/ep_len": {
+        "group": "league",
+        "title": "Average Game Length (Ticks)",
+        "label": "Game Length (ticks)",
+        "help": "Mean duration of self-play matches in ticks (4 ticks = 1 second; 240 ticks = 60s max).",
+        "direction": "target",
+    },
+    "league/sends_per_tick": {
+        "group": "league",
+        "title": "Planet Launches per Tick",
+        "label": "Sends / tick",
+        "help": "Average planet-to-planet launch orders issued per tick.",
+        "direction": "target",
+    },
+    "league/redirs_per_tick": {
+        "group": "league",
+        "title": "Fleet Redirects per Tick",
+        "label": "Redirects / tick",
+        "help": "Average mid-flight fleet redirects issued per tick (reflects tactical responsiveness).",
+        "direction": "target",
+    },
+    "perf/games_per_min": {
+        "group": "perf",
+        "title": "Training Throughput (Games / Min)",
+        "label": "Games / min",
+        "help": "Self-play games completed per wall-clock minute. Higher means faster progress per GPU hour.",
+        "direction": "higher",
+    },
+    "perf/env_ticks_per_sec": {
+        "group": "perf",
+        "title": "Simulator Speed (Env Ticks / Sec)",
+        "label": "Env ticks / sec",
+        "help": "Combined C++ game simulation + GPU inference ticks per second. Higher is faster.",
+        "direction": "higher",
+    },
+    "perf/dt_roll_s": {
+        "group": "perf",
+        "title": "Game Rollout Time (sec / iter)",
+        "label": "Rollout (sec)",
+        "help": "Seconds per iteration spent playing parallel self-play games. Lower is faster.",
+        "direction": "lower",
+    },
+    "perf/dt_upd_s": {
+        "group": "perf",
+        "title": "GPU Weight Update Time (sec / iter)",
+        "label": "GPU Update (sec)",
+        "help": "Seconds per iteration spent running PPO gradient updates on GPU. Lower is faster.",
+        "direction": "lower",
+    },
+    "diag/wn_t40_prod_d": {
+        "group": "diag",
+        "title": "Early Economy vs WaffleNN @ 10s",
+        "label": "vs WaffleNN @ 10s (tick 40)",
+        "help": "Production lead/deficit vs held-out WaffleNN at 10 seconds (tick 40). Closer to 0 or positive is better.",
+        "direction": "higher",
+    },
+    "diag/wo_t30_prod_d": {
+        "group": "diag",
+        "title": "Early Economy vs WaffleOpt @ 7.5s",
+        "label": "vs WaffleOpt @ 7.5s (tick 30)",
+        "help": "Production lead/deficit vs held-out WaffleOpt at 7.5 seconds (tick 30). Positive means ahead on economy.",
+        "direction": "higher",
+    },
+}
+
+
+def _pb_read_varint(buf: bytes, pos: int) -> Tuple[int, int]:
+    shift = 0
+    val = 0
+    n = len(buf)
+    while pos < n:
+        b = buf[pos]
+        pos += 1
+        val |= (b & 0x7F) << shift
+        if not (b & 0x80):
+            return val, pos
+        shift += 7
+        if shift > 70:
+            break
+    return val, pos
+
+
+def _pb_iter_fields(buf: bytes) -> List[Tuple[int, int, Any]]:
+    """Minimal zero-dependency protobuf wire decoder for TensorBoard Event/Summary scalars."""
+    out: List[Tuple[int, int, Any]] = []
+    pos = 0
+    n = len(buf)
+    while pos < n:
+        tag_v, pos = _pb_read_varint(buf, pos)
+        field_no = tag_v >> 3
+        wire = tag_v & 0x07
+        if wire == 0:
+            v, pos = _pb_read_varint(buf, pos)
+            out.append((field_no, wire, v))
+        elif wire == 1:
+            if pos + 8 > n:
+                break
+            out.append((field_no, wire, buf[pos : pos + 8]))
+            pos += 8
+        elif wire == 2:
+            ln, pos = _pb_read_varint(buf, pos)
+            if pos + ln > n:
+                break
+            out.append((field_no, wire, buf[pos : pos + ln]))
+            pos += ln
+        elif wire == 5:
+            if pos + 4 > n:
+                break
+            out.append((field_no, wire, buf[pos : pos + 4]))
+            pos += 4
+        else:
+            break
+    return out
+
+
+def _decode_tfevents_scalars(paths: List[Path], max_bytes: int = 16 * 1024 * 1024) -> Tuple[Dict[str, List[Tuple[int, float, float]]], Optional[float], Optional[float]]:
+    """Read scalar (step, value, wall_time) series from TensorBoard events.out.tfevents.* files."""
+    series_map: Dict[str, List[Tuple[int, float, float]]] = OrderedDict()
+    first_wall: Optional[float] = None
+    last_wall: Optional[float] = None
+    for p in sorted(paths, key=lambda x: x.name):
+        try:
+            raw = p.read_bytes()[:max_bytes]
+        except OSError:
+            continue
+        pos = 0
+        n = len(raw)
+        while pos + 12 <= n:
+            rec_len = struct.unpack_from("<Q", raw, pos)[0]
+            pos += 12  # uint64 length + uint32 masked_crc
+            if rec_len == 0 or pos + rec_len + 4 > n:
+                break
+            payload = raw[pos : pos + rec_len]
+            pos += rec_len + 4  # payload + uint32 masked_crc
+            wall_t = 0.0
+            step = 0
+            summary_bytes: Optional[bytes] = None
+            for fno, wire, val in _pb_iter_fields(payload):
+                if fno == 1 and wire == 1:
+                    wall_t = struct.unpack("<d", val)[0]
+                elif fno == 2 and wire == 0:
+                    step = int(val)
+                elif fno == 5 and wire == 2:
+                    summary_bytes = val
+            if wall_t > 0:
+                if first_wall is None or wall_t < first_wall:
+                    first_wall = wall_t
+                if last_wall is None or wall_t > last_wall:
+                    last_wall = wall_t
+            if not summary_bytes:
+                continue
+            for sfno, swire, sval in _pb_iter_fields(summary_bytes):
+                if sfno != 1 or swire != 2:
+                    continue
+                tag = ""
+                s_val: Optional[float] = None
+                for vfno, vwire, vval in _pb_iter_fields(sval):
+                    if vfno == 1 and vwire == 2:
+                        tag = vval.decode("utf-8", errors="replace")
+                    elif vfno == 2 and vwire == 5:
+                        s_val = float(struct.unpack("<f", vval)[0])
+                    elif vfno == 8 and vwire == 2 and s_val is None:
+                        # TensorProto scalar fallback (TF2 / PyTorch add_scalar tensor encoding)
+                        for tfno, twire, tval in _pb_iter_fields(vval):
+                            if tfno == 4 and twire == 2 and len(tval) == 4:
+                                s_val = float(struct.unpack("<f", tval)[0])
+                            elif tfno == 5 and twire == 5:
+                                s_val = float(struct.unpack("<f", tval)[0])
+                            elif tfno == 5 and twire == 2 and len(tval) >= 4:
+                                s_val = float(struct.unpack_from("<f", tval, 0)[0])
+                if tag and s_val is not None and not (s_val != s_val):
+                    series_map.setdefault(tag, []).append((step, s_val, wall_t))
+    return series_map, first_wall, last_wall
+
+
+def _parse_tfevents(path: Path, label: str, mtime: float) -> Optional[Dict[str, Any]]:
+    """Parse native TensorBoard events.out.tfevents.* files into Training Monitor's unified format."""
+    siblings = sorted(path.parent.glob("events.out.tfevents.*")) or [path]
+    series_map, first_wall, last_wall = _decode_tfevents_scalars(siblings)
+    if not series_map:
+        return None
+
+    t0 = first_wall or mtime
+    all_steps: List[int] = []
+    grouped: Dict[str, List[Tuple[str, List[Dict[str, Any]]]]] = OrderedDict()
+    for tag, pts_raw in series_map.items():
+        pts_raw.sort(key=lambda t: (t[0], t[2]))
+        # Deduplicate repeated steps keeping latest wall_time
+        dedup: OrderedDict[int, Tuple[float, float]] = OrderedDict()
+        for st, val, wt in pts_raw:
+            dedup[st] = (val, wt)
+        pts = [
+            {
+                "x": st,
+                "games": st,
+                "rel_h": round(max(0.0, (wt - t0) / 3600.0), 3) if wt > 0 else 0.0,
+                "y": round(val, 6),
+            }
+            for st, (val, wt) in dedup.items()
+        ]
+        if not pts:
+            continue
+        all_steps.extend(dedup.keys())
+        meta_t = TB_TAG_META.get(tag, {})
+        grp = meta_t.get("group") or (tag.split("/", 1)[0].lower() if "/" in tag else "metrics")
+        grouped.setdefault(grp, []).append((tag, pts))
+
+    if not grouped:
+        return None
+
+    # Build one card per tag (or combine eval Elo pure/search when both exist!)
+    cards: List[Dict[str, Any]] = []
+    used_tags: set[str] = set()
+    if "eval" in grouped:
+        eval_dict = dict(grouped["eval"])
+        if "eval/pure_26r_avg" in eval_dict or "eval/search_26r_avg" in eval_dict:
+            ser = []
+            for k_tag, k_id, lbl in (
+                ("eval/pure_26r_avg", "pure_26r", "Pure Neural Elo (26p)"),
+                ("eval/search_26r_avg", "search_26r", "Search Elo (26p)"),
+            ):
+                if k_tag in eval_dict:
+                    ser.append(_make_series(k_id, lbl, eval_dict[k_tag], bold=True))
+                    used_tags.add(k_tag)
+            cards.append(
+                {
+                    "id": "eval_elo_26p",
+                    "group": "eval",
+                    "tag": "eval/arena_elo_26p",
+                    "label": "26-Planet Elo",
+                    "title": "Arena Strength (26-Planet Elo)",
+                    "help": "Held-out tournament rating averaged across 20 games. Higher is better.",
+                    "direction": "higher",
+                    "unit": "",
+                    "x_label": "step",
+                    "ref_lines": [
+                        {"y": 1668.4, "label": "WaffleOpt (1668)", "optional": True},
+                        {"y": 1679.1, "label": "Gen 6.5 Pure (1679)", "optional": True},
+                        {"y": 1822.0, "label": "Gen 6.5 Search (1822)", "optional": True},
+                        {"y": 2253.2, "label": "WaffleNN (2253)", "optional": True},
+                    ],
+                    "series": ser,
+                }
+            )
+
+    for grp, items in grouped.items():
+        for tag, pts in items:
+            if tag in used_tags:
+                continue
+            meta_t = TB_TAG_META.get(tag, {})
+            short = tag.split("/", 1)[-1] if "/" in tag else tag
+            nice = meta_t.get("title") or short.replace("_", " ").title()
+            lbl = meta_t.get("label") or nice
+            cards.append(
+                {
+                    "id": re.sub(r"[^a-zA-Z0-9_]+", "_", tag).strip("_"),
+                    "group": grp,
+                    "tag": tag,
+                    "label": lbl,
+                    "title": nice,
+                    "help": meta_t.get("help", f"TensorBoard scalar tag `{tag}`."),
+                    "direction": meta_t.get("direction", ""),
+                    "unit": "%" if ("wr" in short.lower() or "acc" in short.lower() or "pct" in short.lower()) else "",
+                    "x_label": "step",
+                    "series": [_make_series(tag, lbl, pts, bold=True)],
+                }
+            )
+
+    primary = cards[0]
+    secondary = cards[1:]
+    max_step = max(all_steps) if all_steps else 0
+    elapsed_s = max(0.0, (last_wall - first_wall)) if (first_wall and last_wall and last_wall > first_wall) else None
+
+    kpis: List[Dict[str, Any]] = []
+    for c in cards[:4]:
+        s0 = c["series"][0]
+        last_pt = s0["points"][-1]
+        kpis.append(
+            {
+                "label": c["label"],
+                "value": f"{last_pt['y']:.4g}{c.get('unit', '')}",
+                "sub": f"step {last_pt['x']:,}",
+                "help": c.get("help", ""),
+                "tone": "neutral",
+            }
+        )
+
+    all_tags = list(series_map.keys())
+    is_galcon = any("26r" in t or "pfsp" in t or "gen7" in label.lower() for t in all_tags)
+    return {
+        "kind": "tfevents",
+        "category": "galcon" if is_galcon else "other",
+        "kind_label": "TensorBoard Events",
+        "title": f"TensorBoard · {path.parent.name}",
+        "gpu": "",
+        "prs": [],
+        "health": [{"label": f"{len(series_map)} scalar tags", "tone": "neutral", "help": "Native TensorBoard tfevents scalars parsed directly without requiring a TensorBoard server."}],
+        "step": max_step,
+        "total_steps": None,
+        "step_label": "step",
+        "elapsed_s": elapsed_s,
+        "elapsed_points": [],
+        "is_done": False,
+        "phase_note": f"{len(siblings)} event file{'s' if len(siblings) != 1 else ''} · {len(series_map)} tags",
+        "meta": {"format": "tfevents", "tags": str(len(series_map))},
+        "timing": None,
+        "kpis": kpis,
+        "charts": {"primary": primary, "secondary": secondary},
+        "table": {
+            "columns": ["Tag", "Latest Value", "Step", "Points"],
+            "rows": [
+                [
+                    tag,
+                    f"{pts[-1][1]:.4g}",
+                    f"{pts[-1][0]:,}",
+                    str(len(pts)),
+                ]
+                for tag, pts in list(series_map.items())[:20]
+            ],
+        },
+        "headline": " · ".join(f"{k['label']} {k['value']}" for k in kpis[:2]),
+    }
+
+
 def _avg_timing(rows: List[Dict[str, Any]]) -> Optional[Dict[str, float]]:
     rolls = [r["roll_s"] for r in rows if r.get("roll_s") is not None]
     upds = [r["upd_s"] for r in rows if r.get("upd_s") is not None]
@@ -495,6 +940,448 @@ def _avg_timing(rows: List[Dict[str, Any]]) -> Optional[Dict[str, float]]:
 # ---------------------------------------------------------------------------
 # First-Class 2026 Parsers: Galcon Gen 6.5, AGI-GTOC, Exoplanet Transit Hunt
 # ---------------------------------------------------------------------------
+
+
+def _g7_session_short_label(path: Path) -> str:
+    name = path.parent.name if path.name == "colab_log.md" else path.stem
+    m = re.search(r"gen7_(s\d+)", name, re.IGNORECASE)
+    return m.group(1) if m else name[:16]
+
+
+def _stitch_galcon_gen7_runs(g7_runs: List[Dict[str, Any]], now_s: float) -> Optional[Dict[str, Any]]:
+    """Combine 2+ Galcon Gen 7 session runs into one continuous All-Sessions TensorBoard timeline."""
+    valid = [r for r in g7_runs if r.get("_g7_stitch") and (r["_g7_stitch"]["blocks"] or r["_g7_stitch"]["iters"])]
+    if len(valid) < 2:
+        return None
+
+    def _sort_key(r: Dict[str, Any]) -> Tuple[int, int, int]:
+        st = r["_g7_stitch"]
+        min_g = min((it["total_games"] for it in st["iters"]), default=10**9)
+        min_b = min((b["b_num"] for b in st["blocks"]), default=10**9)
+        return (min_b, min_g, r["mtime_ms"])
+
+    ordered = sorted(valid, key=_sort_key)
+
+    # Deduplicate overlapping blocks by b_num (prefer latest / evaluated copy) and accumulate continuous rel_h
+    merged_blocks_map: Dict[int, Dict[str, Any]] = {}
+    merged_iters: List[Dict[str, Any]] = []
+    iter_rel_h: List[float] = []
+    session_markers: List[Dict[str, Any]] = []
+    cum_h = 0.0
+    all_prs: List[str] = []
+    seen_iters: set[Tuple[int, int]] = set()
+
+    for idx_s, r in enumerate(ordered):
+        st = r["_g7_stitch"]
+        s_tag = st.get("session_tag") or f"s{idx_s + 1}"
+        s_gpu = st.get("gpu") or ""
+        s_lbl = f"{s_tag} ({s_gpu})" if s_gpu else s_tag
+        all_prs.extend(st.get("prs", []))
+
+        first_g = None
+        first_b = None
+        for b in st["blocks"]:
+            bn = int(b["b_num"])
+            if first_b is None:
+                first_b = bn
+            bc = dict(b)
+            bc["rel_h"] = round(cum_h + float(b.get("elapsed_h", 0.0)), 3)
+            prev = merged_blocks_map.get(bn)
+            if prev is None or (bc["pure_avg"] is not None and (prev["pure_avg"] is None or len(bc["evals"]) >= len(prev["evals"]))):
+                merged_blocks_map[bn] = bc
+
+        sess_iter_s = 0.0
+        for it in st["iters"]:
+            key_it = (int(it["iter"]), int(it["total_games"]))
+            if key_it in seen_iters:
+                continue
+            seen_iters.add(key_it)
+            if first_g is None:
+                first_g = int(it["total_games"])
+            sess_iter_s += float(it["dt_s"])
+            merged_iters.append(it)
+            iter_rel_h.append(round(cum_h + sess_iter_s / 3600.0, 3))
+
+        if idx_s > 0:
+            session_markers.append(
+                {
+                    "label": s_lbl,
+                    "games": first_g,
+                    "block": first_b,
+                    "rel_h": round(cum_h, 3),
+                }
+            )
+        sess_dur_h = max(
+            float(st.get("elapsed_s", 0.0)) / 3600.0,
+            max((float(b.get("elapsed_h", 0.0)) for b in st["blocks"]), default=0.0),
+            sess_iter_s / 3600.0,
+        )
+        cum_h += sess_dur_h
+
+    blocks = [merged_blocks_map[k] for k in sorted(merged_blocks_map)]
+    eval_blocks = [b for b in blocks if b["pure_avg"] is not None]
+    search_blocks = [b for b in eval_blocks if b["search_avg"] is not None]
+    best_pure_b = max(eval_blocks, key=lambda b: b["pure_avg"]) if eval_blocks else None
+    best_search_b = max(search_blocks, key=lambda b: b["search_avg"]) if search_blocks else None
+    latest_run = next((r for r in reversed(ordered) if r["status"] == "live"), ordered[-1])
+    last_it = merged_iters[-1] if merged_iters else None
+    prs = sorted(set(all_prs), key=lambda u: int(u.rsplit("/", 1)[-1]))
+
+    elo_ref_lines = [
+        {"y": 1668.4, "label": "WaffleOpt (1668)", "optional": True},
+        {"y": 1679.1, "label": "Gen 6.5 Pure (1679)", "optional": True},
+        {"y": 1822.0, "label": "Gen 6.5 Search (1822)", "optional": True},
+        {"y": 2253.2, "label": "WaffleNN (2253)", "optional": True},
+        {"y": 2352.2, "label": "WaffleNN IM5 (2352)", "optional": True},
+    ]
+
+    prim_series = []
+    if eval_blocks:
+        prim_series.append(
+            _make_series(
+                "pure_26r",
+                "Pure Neural Elo (26p)",
+                [
+                    {
+                        "x": b["total_games"] or b["b_num"],
+                        "block": b["b_num"],
+                        "games": b["total_games"],
+                        "rel_h": b["rel_h"],
+                        "y": b["pure_avg"],
+                        "best": bool(best_pure_b and b["b_num"] == best_pure_b["b_num"]),
+                    }
+                    for b in eval_blocks
+                ],
+                bold=True,
+            )
+        )
+    if search_blocks:
+        prim_series.append(
+            _make_series(
+                "search_26r",
+                "Search Elo (26p, 1-step)",
+                [
+                    {
+                        "x": b["total_games"] or b["b_num"],
+                        "block": b["b_num"],
+                        "games": b["total_games"],
+                        "rel_h": b["rel_h"],
+                        "y": b["search_avg"],
+                        "best": bool(best_search_b and b["b_num"] == best_search_b["b_num"]),
+                    }
+                    for b in search_blocks
+                ],
+                bold=True,
+            )
+        )
+    primary_chart: Dict[str, Any] = {
+        "id": "eval_elo_26p",
+        "group": "eval",
+        "tag": "eval/arena_elo_26p",
+        "label": "26-Planet Elo",
+        "title": "Arena Strength Across All Sessions (26-Planet Elo)",
+        "help": "Full stitched training curve across all Gen 7 sessions. Pure Neural = raw network (~2 ms/turn); Search = network + 1-step lookahead.",
+        "direction": "higher",
+        "unit": "",
+        "x_label": "games",
+        "ref_lines": elo_ref_lines,
+        "session_markers": session_markers,
+        "series": prim_series,
+    }
+
+    secondary: List[Dict[str, Any]] = []
+    s16_pts = [
+        {"x": b["total_games"] or b["b_num"], "block": b["b_num"], "games": b["total_games"], "rel_h": b["rel_h"], "y": b["s16_elo"]}
+        for b in eval_blocks
+        if b["s16_elo"] is not None
+    ]
+    if s16_pts:
+        secondary.append(
+            {
+                "id": "s16",
+                "group": "eval",
+                "tag": "eval/arena_elo_16p",
+                "label": "16-Planet Elo",
+                "title": "Generalization Rating (16-Planet Elo)",
+                "help": "Held-out rating on smaller 16-planet maps across all sessions. Higher is better (~450 pts lower scale than 26-planet).",
+                "direction": "higher",
+                "unit": "",
+                "x_label": "games",
+                "ref_lines": [
+                    {"y": 1224.0, "label": "WaffleOpt 16p (1224)", "optional": True},
+                    {"y": 1700.4, "label": "WaffleNN 16p (1700)", "optional": True},
+                ],
+                "session_markers": session_markers,
+                "series": [_make_series("s16_elo", "Pure Neural Elo (16p)", s16_pts, bold=True)],
+            }
+        )
+    if merged_iters:
+        # Downsample very dense iter curves gracefully (>600 pts) while preserving every point up to 600
+        stride = max(1, len(merged_iters) // 500)
+        it_sample = [(i, merged_iters[i]) for i in range(0, len(merged_iters), stride)]
+        if it_sample[-1][0] != len(merged_iters) - 1:
+            it_sample.append((len(merged_iters) - 1, merged_iters[-1]))
+
+        secondary.extend(
+            [
+                {
+                    "id": "wr",
+                    "group": "league",
+                    "tag": "league/win_rate",
+                    "label": "Matchup Win Rate",
+                    "title": "Win Rate vs Past Self & Benchmark Bots (%)",
+                    "help": "Self-Play Pool = win rate vs past snapshots (healthy ~45–55%). Benchmark Bots = win rate vs fixed sparring bots (higher is better).",
+                    "direction": "target",
+                    "unit": "%",
+                    "x_label": "games",
+                    "y_min": 0,
+                    "y_max": 100,
+                    "ref_line": 50.0,
+                    "ref_label": "50% even",
+                    "session_markers": session_markers,
+                    "series": [
+                        _make_series(
+                            "pfsp_wr",
+                            "Self-Play Pool Win %",
+                            [{"x": r["total_games"], "iter": r["iter"], "games": r["total_games"], "rel_h": iter_rel_h[i], "y": r["pfsp_wr"]} for i, r in it_sample],
+                            bold=True,
+                        ),
+                        _make_series(
+                            "anc_wr",
+                            "Benchmark Bots Win %",
+                            [{"x": r["total_games"], "iter": r["iter"], "games": r["total_games"], "rel_h": iter_rel_h[i], "y": r["anc_wr"]} for i, r in it_sample if r["anc_wr"] is not None],
+                        ),
+                    ],
+                },
+                {
+                    "id": "kl",
+                    "group": "train",
+                    "tag": "train/policy_stability",
+                    "label": "Update Stability (KL)",
+                    "title": "Policy Update Shift (KL) & Clipped Fraction",
+                    "help": "How much the bot's behavior shifted per update. Healthy KL is 0.015–0.030; spikes above 0.045 trigger an automatic safety brake.",
+                    "direction": "target",
+                    "unit": "",
+                    "x_label": "games",
+                    "ref_line": 0.03,
+                    "ref_label": "target KL (0.03)",
+                    "session_markers": session_markers,
+                    "series": [
+                        _make_series(
+                            "kl",
+                            "Policy Shift (KL)",
+                            [{"x": r["total_games"], "iter": r["iter"], "games": r["total_games"], "rel_h": iter_rel_h[i], "y": r["kl"]} for i, r in it_sample],
+                            bold=True,
+                        ),
+                        _make_series(
+                            "clip",
+                            "Clipped Updates",
+                            [{"x": r["total_games"], "iter": r["iter"], "games": r["total_games"], "rel_h": iter_rel_h[i], "y": r["clip"]} for i, r in it_sample],
+                        ),
+                    ],
+                },
+                {
+                    "id": "val_ent",
+                    "group": "train",
+                    "tag": "train/value_and_exploration",
+                    "label": "Value Error & Exploration",
+                    "title": "Win-Predictor Error & Move Exploration",
+                    "help": "Value Error measures win-prediction accuracy (lower is better). Exploration measures target & fleet selection variety.",
+                    "direction": "lower",
+                    "unit": "",
+                    "x_label": "games",
+                    "session_markers": session_markers,
+                    "series": [
+                        _make_series(
+                            "val",
+                            "Value Error (lower = better)",
+                            [{"x": r["total_games"], "iter": r["iter"], "games": r["total_games"], "rel_h": iter_rel_h[i], "y": r["val"]} for i, r in it_sample],
+                            bold=True,
+                        ),
+                        _make_series(
+                            "ent_a",
+                            "Target Exploration",
+                            [{"x": r["total_games"], "iter": r["iter"], "games": r["total_games"], "rel_h": iter_rel_h[i], "y": r["ent_a"]} for i, r in it_sample],
+                        ),
+                        _make_series(
+                            "ent_s",
+                            "Fleet Exploration",
+                            [{"x": r["total_games"], "iter": r["iter"], "games": r["total_games"], "rel_h": iter_rel_h[i], "y": r["ent_s"]} for i, r in it_sample],
+                        ),
+                    ],
+                },
+                {
+                    "id": "speed",
+                    "group": "perf",
+                    "tag": "perf/throughput",
+                    "label": "Training Speed",
+                    "title": "Self-Play Throughput (Games per Minute)",
+                    "help": "Self-play games completed per minute across hardware tiers (L4 vs G4). Higher is faster.",
+                    "direction": "higher",
+                    "unit": "",
+                    "x_label": "games",
+                    "session_markers": session_markers,
+                    "series": [
+                        _make_series(
+                            "g_per_m",
+                            "Games / min",
+                            [{"x": r["total_games"], "iter": r["iter"], "games": r["total_games"], "rel_h": iter_rel_h[i], "y": r["g_per_m"]} for i, r in it_sample],
+                            bold=True,
+                        ),
+                    ],
+                },
+                {
+                    "id": "step_time",
+                    "group": "perf",
+                    "tag": "perf/step_time",
+                    "label": "Step Time Split",
+                    "title": "Iteration Time: Game Simulation vs GPU Update (sec)",
+                    "help": "Seconds spent each iteration running parallel game rollouts vs GPU gradient updates. Lower is faster.",
+                    "direction": "lower",
+                    "unit": "s",
+                    "x_label": "games",
+                    "session_markers": session_markers,
+                    "series": [
+                        _make_series(
+                            "roll_s",
+                            "Game Rollout (sec)",
+                            [{"x": r["total_games"], "iter": r["iter"], "games": r["total_games"], "rel_h": iter_rel_h[i], "y": r["roll_s"]} for i, r in it_sample],
+                            bold=True,
+                        ),
+                        _make_series(
+                            "upd_s",
+                            "GPU Update (sec)",
+                            [{"x": r["total_games"], "iter": r["iter"], "games": r["total_games"], "rel_h": iter_rel_h[i], "y": r["upd_s"]} for i, r in it_sample],
+                        ),
+                    ],
+                },
+            ]
+        )
+
+    wn20 = [{"x": b["total_games"] or b["b_num"], "block": b["b_num"], "games": b["total_games"], "rel_h": b["rel_h"], "y": b["wn_t20"]} for b in blocks if b["wn_t20"] is not None]
+    wn40 = [{"x": b["total_games"] or b["b_num"], "block": b["b_num"], "games": b["total_games"], "rel_h": b["rel_h"], "y": b["wn_t40"]} for b in blocks if b["wn_t40"] is not None]
+    wo20 = [{"x": b["total_games"] or b["b_num"], "block": b["b_num"], "games": b["total_games"], "rel_h": b["rel_h"], "y": b["wo_t20"]} for b in blocks if b["wo_t20"] is not None]
+    if wn20 or wn40 or wo20:
+        secondary.append(
+            {
+                "id": "opening",
+                "group": "diag",
+                "tag": "diag/early_economy",
+                "label": "Early Economy Gap",
+                "title": "Early-Game Production Lead vs Top Bots (5s & 10s)",
+                "help": "Planet production lead/deficit vs held-out WaffleNN and WaffleOpt at 5 seconds (tick 20) and 10 seconds (tick 40). Closer to 0 or positive is better.",
+                "direction": "higher",
+                "unit": "",
+                "x_label": "games",
+                "ref_line": 0.0,
+                "ref_label": "tied (0)",
+                "session_markers": session_markers,
+                "series": [
+                    s
+                    for s in (
+                        _make_series("wn_t20", "vs WaffleNN @ 5s (tick 20)", wn20, bold=True) if wn20 else None,
+                        _make_series("wo_t20", "vs WaffleOpt @ 5s (tick 20)", wo20) if wo20 else None,
+                        _make_series("wn_t40", "vs WaffleNN @ 10s (tick 40)", wn40) if wn40 else None,
+                    )
+                    if s is not None
+                ],
+            }
+        )
+
+    first_lbl = ordered[0]["_g7_stitch"].get("session_tag") or "s1"
+    last_lbl = ordered[-1]["_g7_stitch"].get("session_tag") or f"s{len(ordered)}"
+    tot_g = last_it["total_games"] if last_it else (blocks[-1]["total_games"] if blocks else 0)
+    kpis = [
+        {
+            "label": "Best Pure Elo (26p)",
+            "value": f"{best_pure_b['pure_avg']:.1f}" if best_pure_b else "—",
+            "sub": f"{best_pure_b['tag']} ({best_pure_b['total_games']:,}g)" if best_pure_b else "—",
+            "help": "Highest 20-game held-out rating across all sessions using the raw neural network alone.",
+            "tone": "good" if best_pure_b and best_pure_b["pure_avg"] >= 1679.1 else "neutral",
+        },
+        {
+            "label": "Best Search Elo (26p)",
+            "value": f"{best_search_b['search_avg']:.1f}" if best_search_b else "—",
+            "sub": f"{best_search_b['tag']} ({best_search_b['total_games']:,}g)" if best_search_b else "—",
+            "help": "Highest 20-game held-out rating across all sessions with 1-step physics lookahead.",
+            "tone": "good" if best_search_b and best_search_b["search_avg"] >= 1700.0 else "neutral",
+        },
+        {
+            "label": "Total Games Played",
+            "value": f"{tot_g:,}" if tot_g else "—",
+            "sub": f"{len(ordered)} sessions · {cum_h:.1f}h total GPU time",
+            "help": "Cumulative self-play & sparring games across all stitched Gen 7 sessions.",
+            "tone": "neutral",
+        },
+        {
+            "label": "Latest Update Stability (KL)",
+            "value": f"{last_it['kl']:.4f}" if last_it else "—",
+            "sub": f"value err {last_it['val']:.3f} · {last_it['g_per_m']:.0f} games/min" if last_it else "—",
+            "help": "Most recent policy shift per update (healthy: 0.015–0.030) and win-predictor error.",
+            "tone": "good" if (last_it and last_it["kl"] <= 0.032) else "neutral",
+        },
+    ]
+
+    hl_parts = []
+    if best_pure_b:
+        hl_parts.append(f"pure {best_pure_b['pure_avg']:.1f}")
+    if best_search_b:
+        hl_parts.append(f"search {best_search_b['search_avg']:.1f}")
+    if tot_g:
+        hl_parts.append(f"{tot_g:,}g")
+    hl_parts.append(f"{len(ordered)} sessions")
+
+    table_cols = ["Block", "Total Games", "Pure Elo (26p)", "Search Elo (26p)", "16-Planet Elo", "Early Prod vs WaffleNN (5s / 10s)", "Status"]
+    table_rows = [
+        [
+            b["tag"],
+            f"{b['total_games']:,}" if b["total_games"] else "—",
+            f"{b['pure_avg']:.1f}" if b["pure_avg"] is not None else "—",
+            f"{b['search_avg']:.1f}" if b["search_avg"] is not None else "—",
+            f"{b['s16_elo']:.1f}" if b["s16_elo"] is not None else "—",
+            (
+                f"{b['wn_t20']:+.0f} / {b['wn_t40']:+.0f}"
+                if (b["wn_t20"] is not None and b["wn_t40"] is not None)
+                else (f"— / {b['wn_t40']:+.0f}" if b["wn_t40"] is not None else "—")
+            ),
+            b["status"],
+        ]
+        for b in reversed(blocks[-20:])
+    ]
+
+    return {
+        "id": "galcon_gen7_all_sessions",
+        "title": f"Galcon Gen 7 · All Sessions ({first_lbl}–{last_lbl})",
+        "kind": "galcon_gen7",
+        "category": "galcon",
+        "kind_label": "Galcon Gen 7 (Stitched)",
+        "gpu": latest_run.get("gpu", ""),
+        "status": latest_run["status"],
+        "step": len(blocks),
+        "total_steps": None,
+        "step_label": "block",
+        "mtime_ms": latest_run["mtime_ms"],
+        "age_s": round(max(0.0, now_s - latest_run["mtime_ms"] / 1000.0), 1),
+        "source": f"{len(ordered)} stitched Gen 7 sessions",
+        "path": latest_run["path"],
+        "sec_per_step": latest_run.get("sec_per_step"),
+        "eta_s": latest_run.get("eta_s"),
+        "elapsed_s": round(cum_h * 3600.0, 1),
+        "phase_note": latest_run.get("phase_note"),
+        "meta": {
+            "sessions": f"{len(ordered)} ({first_lbl}..{last_lbl})",
+            "blocks": f"{blocks[0]['tag']}..{blocks[-1]['tag']}" if blocks else "—",
+            "gpu_hours": f"{cum_h:.1f}h",
+        },
+        "timing": _avg_timing(merged_iters),
+        "prs": prs,
+        "health": latest_run.get("health", []),
+        "kpis": kpis,
+        "charts": {"primary": primary_chart, "secondary": secondary},
+        "table": {"columns": table_cols, "rows": table_rows},
+        "headline": " · ".join(hl_parts),
+        "tail": latest_run.get("tail", []),
+    }
 
 
 def _parse_galcon_gen7(text: str, path: Path, label: str, mtime: float) -> Optional[Dict[str, Any]]:
@@ -757,20 +1644,42 @@ def _parse_galcon_gen7(text: str, path: Path, label: str, mtime: float) -> Optio
         total_steps = cur_step if is_done and cur_step > 0 else None
 
     elapsed_points: List[Tuple[int, float]] = []
+    iter_rel_h: List[float] = []
     if iters:
         cum = 0.0
         for idx_it, r in enumerate(iters, start=1):
             cum += r["dt_s"]
             elapsed_points.append((idx_it, cum))
+            iter_rel_h.append(round(cum / 3600.0, 3))
 
-    # Primary chart: Held-Out Elo across blocks (or live PFSP & Anchor WR before Block 1 eval)
+    # Build plain-English Gen 7 TensorBoard-unified charts with multi-axis coordinates (block/iter, games, rel_h)
+    elo_ref_lines: List[Dict[str, Any]] = []
+    if init_best_pure is not None and init_best_pure > 0:
+        elo_ref_lines.append({"y": init_best_pure, "label": "Session Start Best", "optional": False})
+    elo_ref_lines.extend(
+        [
+            {"y": 1668.4, "label": "WaffleOpt (1668)", "optional": True},
+            {"y": 1679.1, "label": "Gen 6.5 Pure (1679)", "optional": True},
+            {"y": 1822.0, "label": "Gen 6.5 Search (1822)", "optional": True},
+            {"y": 2253.2, "label": "WaffleNN (2253)", "optional": True},
+            {"y": 2352.2, "label": "WaffleNN IM5 (2352)", "optional": True},
+        ]
+    )
+
     if eval_blocks:
         prim_series = [
             _make_series(
                 "pure_26r",
-                "Pure26 Avg",
+                "Pure Neural Elo (26p)",
                 [
-                    {"x": b["b_num"], "y": b["pure_avg"], "best": bool(best_pure_b and b["b_num"] == best_pure_b["b_num"])}
+                    {
+                        "x": b["b_num"],
+                        "block": b["b_num"],
+                        "games": b["total_games"],
+                        "rel_h": round(b["elapsed_h"], 3),
+                        "y": b["pure_avg"],
+                        "best": bool(best_pure_b and b["b_num"] == best_pure_b["b_num"]),
+                    }
                     for b in eval_blocks
                 ],
                 bold=True,
@@ -780,189 +1689,314 @@ def _parse_galcon_gen7(text: str, path: Path, label: str, mtime: float) -> Optio
             prim_series.append(
                 _make_series(
                     "search_26r",
-                    "Search26 Avg",
+                    "Search Elo (26p, 1-step)",
                     [
-                        {"x": b["b_num"], "y": b["search_avg"], "best": bool(best_search_b and b["b_num"] == best_search_b["b_num"])}
+                        {
+                            "x": b["b_num"],
+                            "block": b["b_num"],
+                            "games": b["total_games"],
+                            "rel_h": round(b["elapsed_h"], 3),
+                            "y": b["search_avg"],
+                            "best": bool(best_search_b and b["b_num"] == best_search_b["b_num"]),
+                        }
                         for b in search_blocks
                     ],
                     bold=True,
                 )
             )
         primary_chart: Dict[str, Any] = {
-            "title": "Gen 7 Held-Out Calibrated Arena Elo (20-Seed Avg)",
+            "id": "eval_elo_26p",
+            "group": "eval",
+            "tag": "eval/arena_elo_26p",
+            "label": "26-Planet Elo",
+            "title": "Arena Strength (26-Planet Elo, 20-Game Avg)",
+            "help": "Held-out tournament rating averaged across 20 standard 26-planet games. Pure Neural = raw network (~2 ms/turn); Search = network + 1-step lookahead.",
+            "direction": "higher",
             "unit": "",
             "x_label": "b",
             "ref_line": init_best_pure,
             "ref_label": "start best",
+            "ref_lines": elo_ref_lines,
             "series": prim_series,
         }
     else:
         primary_chart = {
-            "title": "Live PFSP League & Anchor Win Rate (%)",
+            "id": "wr",
+            "group": "league",
+            "tag": "league/win_rate",
+            "label": "Matchup Win Rate",
+            "title": "Live Win Rate vs Past Self & Benchmark Bots (%)",
+            "help": "Self-Play Pool = win rate against past snapshots (healthy around 45–55%). Benchmark Bots = win rate against fixed sparring bots (higher is better).",
+            "direction": "target",
             "unit": "%",
             "x_label": "iter",
             "y_min": 0,
             "y_max": 100,
             "ref_line": 50.0,
-            "ref_label": "50%",
+            "ref_label": "50% even",
             "series": [
-                _make_series("pfsp_wr", "PFSP WR %", [{"x": r["iter"], "y": r["pfsp_wr"]} for r in iters], bold=True),
+                _make_series(
+                    "pfsp_wr",
+                    "Self-Play Pool Win %",
+                    [{"x": r["iter"], "iter": r["iter"], "games": r["total_games"], "rel_h": iter_rel_h[i], "y": r["pfsp_wr"]} for i, r in enumerate(iters)],
+                    bold=True,
+                ),
                 _make_series(
                     "anc_wr",
-                    "Anchor WR %",
-                    [{"x": r["iter"], "y": r["anc_wr"]} for r in iters if r["anc_wr"] is not None],
+                    "Benchmark Bots Win %",
+                    [{"x": r["iter"], "iter": r["iter"], "games": r["total_games"], "rel_h": iter_rel_h[i], "y": r["anc_wr"]} for i, r in enumerate(iters) if r["anc_wr"] is not None],
                 ),
             ],
         }
 
-    # Secondary tabs (live-updating every ~40s iteration!)
+    # Secondary cards organized by TensorBoard namespaces (eval/, league/, train/, perf/, diag/)
     secondary: List[Dict[str, Any]] = []
-    if iters:
+    s16_pts = [
+        {"x": b["b_num"], "block": b["b_num"], "games": b["total_games"], "rel_h": round(b["elapsed_h"], 3), "y": b["s16_elo"]}
+        for b in eval_blocks
+        if b["s16_elo"] is not None
+    ]
+    if s16_pts:
         secondary.append(
             {
-                "id": "kl",
-                "label": "KL & Clip",
-                "title": "PPO Approx-KL & Clip Fraction (target_kl=0.03)",
+                "id": "s16",
+                "group": "eval",
+                "tag": "eval/arena_elo_16p",
+                "label": "16-Planet Elo",
+                "title": "Generalization Rating (16-Planet Elo)",
+                "help": "Held-out rating on smaller 16-planet maps to confirm the bot generalizes beyond 26-planet boards. Scale sits ~450 pts lower than 26-planet.",
+                "direction": "higher",
                 "unit": "",
-                "x_label": "iter",
-                "ref_line": 0.03,
-                "ref_label": "target_kl",
-                "series": [
-                    _make_series("kl", "Approx KL", [{"x": r["iter"], "y": r["kl"]} for r in iters], bold=True),
-                    _make_series("clip", "Clip Frac", [{"x": r["iter"], "y": r["clip"]} for r in iters]),
+                "x_label": "b",
+                "ref_line": 1224.0,
+                "ref_label": "WaffleOpt 16p",
+                "ref_lines": [
+                    {"y": 1224.0, "label": "WaffleOpt 16p (1224)", "optional": True},
+                    {"y": 1700.4, "label": "WaffleNN 16p (1700)", "optional": True},
                 ],
+                "series": [_make_series("s16_elo", "Pure Neural Elo (16p)", s16_pts, bold=True)],
             }
         )
+    if iters:
         if eval_blocks:
             secondary.append(
                 {
                     "id": "wr",
-                    "label": "PFSP / Anc %",
-                    "title": "Live PFSP Snapshot & Algorithmic Anchor Win Rate (%)",
+                    "group": "league",
+                    "tag": "league/win_rate",
+                    "label": "Matchup Win Rate",
+                    "title": "Live Win Rate vs Past Self & Benchmark Bots (%)",
+                    "help": "Self-Play Pool = win rate vs past snapshots (healthy ~45–55% as pool strengthens). Benchmark Bots = win rate vs fixed sparring bots (WaffleOpt, Waffle, Sparkyn, Hivemind, Gen 6.5).",
+                    "direction": "target",
                     "unit": "%",
                     "x_label": "iter",
                     "y_min": 0,
                     "y_max": 100,
                     "ref_line": 50.0,
-                    "ref_label": "50%",
+                    "ref_label": "50% even",
                     "series": [
-                        _make_series("pfsp_wr", "PFSP WR %", [{"x": r["iter"], "y": r["pfsp_wr"]} for r in iters], bold=True),
+                        _make_series(
+                            "pfsp_wr",
+                            "Self-Play Pool Win %",
+                            [{"x": r["iter"], "iter": r["iter"], "games": r["total_games"], "rel_h": iter_rel_h[i], "y": r["pfsp_wr"]} for i, r in enumerate(iters)],
+                            bold=True,
+                        ),
                         _make_series(
                             "anc_wr",
-                            "Anchor WR %",
-                            [{"x": r["iter"], "y": r["anc_wr"]} for r in iters if r["anc_wr"] is not None],
+                            "Benchmark Bots Win %",
+                            [{"x": r["iter"], "iter": r["iter"], "games": r["total_games"], "rel_h": iter_rel_h[i], "y": r["anc_wr"]} for i, r in enumerate(iters) if r["anc_wr"] is not None],
                         ),
                     ],
                 }
             )
         secondary.append(
             {
+                "id": "kl",
+                "group": "train",
+                "tag": "train/policy_stability",
+                "label": "Update Stability (KL)",
+                "title": "Policy Update Shift (KL) & Clipped Fraction",
+                "help": "How much the bot's decisions changed in one update. Healthy KL is 0.015–0.030; spiking above 0.045 triggers an automatic safety brake so training stays stable.",
+                "direction": "target",
+                "unit": "",
+                "x_label": "iter",
+                "ref_line": 0.03,
+                "ref_label": "target KL (0.03)",
+                "series": [
+                    _make_series(
+                        "kl",
+                        "Policy Shift (KL)",
+                        [{"x": r["iter"], "iter": r["iter"], "games": r["total_games"], "rel_h": iter_rel_h[i], "y": r["kl"]} for i, r in enumerate(iters)],
+                        bold=True,
+                    ),
+                    _make_series(
+                        "clip",
+                        "Clipped Updates",
+                        [{"x": r["iter"], "iter": r["iter"], "games": r["total_games"], "rel_h": iter_rel_h[i], "y": r["clip"]} for i, r in enumerate(iters)],
+                    ),
+                ],
+            }
+        )
+        secondary.append(
+            {
                 "id": "val_ent",
-                "label": "Val & Ent",
-                "title": "Value Loss & Policy Entropy (Act / Sel)",
+                "group": "train",
+                "tag": "train/value_and_exploration",
+                "label": "Value Error & Exploration",
+                "title": "Win-Predictor Error & Move Exploration",
+                "help": "Value Error = how wrong the bot's win-probability estimate is (lower is better). Exploration = move variety for target & fleet choice (near 0 means getting stuck).",
+                "direction": "lower",
                 "unit": "",
                 "x_label": "iter",
                 "series": [
-                    _make_series("val", "Value Loss", [{"x": r["iter"], "y": r["val"]} for r in iters], bold=True),
-                    _make_series("ent_a", "Act Entropy", [{"x": r["iter"], "y": r["ent_a"]} for r in iters]),
-                    _make_series("ent_s", "Sel Entropy", [{"x": r["iter"], "y": r["ent_s"]} for r in iters]),
+                    _make_series(
+                        "val",
+                        "Value Error (lower = better)",
+                        [{"x": r["iter"], "iter": r["iter"], "games": r["total_games"], "rel_h": iter_rel_h[i], "y": r["val"]} for i, r in enumerate(iters)],
+                        bold=True,
+                    ),
+                    _make_series(
+                        "ent_a",
+                        "Target Exploration",
+                        [{"x": r["iter"], "iter": r["iter"], "games": r["total_games"], "rel_h": iter_rel_h[i], "y": r["ent_a"]} for i, r in enumerate(iters)],
+                    ),
+                    _make_series(
+                        "ent_s",
+                        "Fleet Exploration",
+                        [{"x": r["iter"], "iter": r["iter"], "games": r["total_games"], "rel_h": iter_rel_h[i], "y": r["ent_s"]} for i, r in enumerate(iters)],
+                    ),
                 ],
             }
         )
         secondary.append(
             {
                 "id": "speed",
-                "label": "Speed / Tempo",
-                "title": "Rollout Throughput (env-t/s) & Redirects/Tick",
+                "group": "perf",
+                "tag": "perf/throughput",
+                "label": "Training Speed",
+                "title": "Self-Play Throughput (Games per Minute)",
+                "help": "Self-play games completed per minute of wall-clock time. Higher means more experience collected per GPU hour.",
+                "direction": "higher",
                 "unit": "",
                 "x_label": "iter",
                 "series": [
-                    _make_series("env_ts", "env-t/s", [{"x": r["iter"], "y": r["env_ts"]} for r in iters], bold=True),
+                    _make_series(
+                        "g_per_m",
+                        "Games / min",
+                        [{"x": r["iter"], "iter": r["iter"], "games": r["total_games"], "rel_h": iter_rel_h[i], "y": r["g_per_m"]} for i, r in enumerate(iters)],
+                        bold=True,
+                    ),
                 ],
             }
         )
-    s16_pts = [{"x": b["b_num"], "y": b["s16_elo"]} for b in eval_blocks if b["s16_elo"] is not None]
-    if s16_pts:
         secondary.append(
             {
-                "id": "s16",
-                "label": "Standard16",
-                "title": "Standard16 Redir-ON Held-Out Elo (40k)",
-                "unit": "",
-                "x_label": "b",
-                "ref_line": 1100.0,
-                "ref_label": "1100",
-                "series": [_make_series("s16_elo", "Pure 16p Elo", s16_pts, bold=True)],
+                "id": "step_time",
+                "group": "perf",
+                "tag": "perf/step_time",
+                "label": "Step Time Split",
+                "title": "Iteration Time: Game Simulation vs GPU Update (sec)",
+                "help": "Seconds spent each iteration running parallel game rollouts vs GPU gradient updates. Lower is faster; reveals where the hardware bottleneck sits.",
+                "direction": "lower",
+                "unit": "s",
+                "x_label": "iter",
+                "series": [
+                    _make_series(
+                        "roll_s",
+                        "Game Rollout (sec)",
+                        [{"x": r["iter"], "iter": r["iter"], "games": r["total_games"], "rel_h": iter_rel_h[i], "y": r["roll_s"]} for i, r in enumerate(iters)],
+                        bold=True,
+                    ),
+                    _make_series(
+                        "upd_s",
+                        "GPU Update (sec)",
+                        [{"x": r["iter"], "iter": r["iter"], "games": r["total_games"], "rel_h": iter_rel_h[i], "y": r["upd_s"]} for i, r in enumerate(iters)],
+                    ),
+                ],
             }
         )
-    wn20 = [{"x": b["b_num"], "y": b["wn_t20"]} for b in blocks if b["wn_t20"] is not None]
-    wn40 = [{"x": b["b_num"], "y": b["wn_t40"]} for b in blocks if b["wn_t40"] is not None]
-    wo20 = [{"x": b["b_num"], "y": b["wo_t20"]} for b in blocks if b["wo_t20"] is not None]
+    wn20 = [{"x": b["b_num"], "block": b["b_num"], "games": b["total_games"], "rel_h": round(b["elapsed_h"], 3), "y": b["wn_t20"]} for b in blocks if b["wn_t20"] is not None]
+    wn40 = [{"x": b["b_num"], "block": b["b_num"], "games": b["total_games"], "rel_h": round(b["elapsed_h"], 3), "y": b["wn_t40"]} for b in blocks if b["wn_t40"] is not None]
+    wo20 = [{"x": b["b_num"], "block": b["b_num"], "games": b["total_games"], "rel_h": round(b["elapsed_h"], 3), "y": b["wo_t20"]} for b in blocks if b["wo_t20"] is not None]
     if wn20 or wn40 or wo20:
         secondary.append(
             {
                 "id": "opening",
-                "label": "Opening Δ",
-                "title": "Opening Production Delta vs Wafflenn (t=20 / t=40) & Waffleopt (t=20)",
+                "group": "diag",
+                "tag": "diag/early_economy",
+                "label": "Early Economy Gap",
+                "title": "Early-Game Production Lead vs Top Bots (5s & 10s)",
+                "help": "Planet production lead or deficit against held-out bots at 5 seconds (tick 20) and 10 seconds (tick 40). Zero = tied; positive = ahead on economy.",
+                "direction": "higher",
                 "unit": "",
                 "x_label": "b",
                 "ref_line": 0.0,
-                "ref_label": "even",
+                "ref_label": "tied (0)",
                 "series": [
                     s
                     for s in (
-                        _make_series("wn_t20", "wn t=20 Δ", wn20, bold=True) if wn20 else None,
-                        _make_series("wo_t20", "wo t=20 Δ", wo20) if wo20 else None,
-                        _make_series("wn_t40", "wn t=40 Δ", wn40) if wn40 else None,
+                        _make_series("wn_t20", "vs WaffleNN @ 5s (tick 20)", wn20, bold=True) if wn20 else None,
+                        _make_series("wo_t20", "vs WaffleOpt @ 5s (tick 20)", wo20) if wo20 else None,
+                        _make_series("wn_t40", "vs WaffleNN @ 10s (tick 40)", wn40) if wn40 else None,
                     )
                     if s is not None
                 ],
             }
         )
 
-    # KPIs
+    # Plain-English KPIs (with built-in hover explanations)
     p_delta = (best_pure_b["pure_avg"] - init_best_pure) if (best_pure_b and init_best_pure is not None) else None
     best_p_str = f"{best_pure_b['pure_avg']:.1f}" if best_pure_b else (f"{init_best_pure:.1f}" if init_best_pure else "—")
     best_p_sub = (
         f"{best_pure_b['tag']}"
-        + (f" ({p_delta:+.1f})" if p_delta is not None else "")
+        + (f" ({p_delta:+.1f} this run)" if p_delta is not None else "")
         if best_pure_b
         else "awaiting Block 1 eval"
     )
     if best_search_b:
         s_gain = best_search_b["search_avg"] - (best_search_b["pure_avg"] or 0.0)
         kpi2 = {
-            "label": "Best Search26 Elo",
+            "label": "Best Search Elo (26p)",
             "value": f"{best_search_b['search_avg']:.1f}",
-            "sub": f"{best_search_b['tag']} · {s_gain:+.1f} vs pure",
+            "sub": f"{best_search_b['tag']} · {s_gain:+.1f} over pure",
+            "help": "Highest 20-game rating when adding 1-step physics lookahead scored by the neural value head.",
             "tone": "good" if s_gain > 0 else "neutral",
         }
     else:
         kpi2 = {
-            "label": "Latest Std16 Elo",
+            "label": "Latest 16-Planet Elo",
             "value": f"{latest_eval_b['s16_elo']:.1f}" if (latest_eval_b and latest_eval_b["s16_elo"] is not None) else "—",
-            "sub": latest_eval_b["tag"] if latest_eval_b else "16-planet ladder",
+            "sub": latest_eval_b["tag"] if latest_eval_b else "16-planet generalization",
+            "help": "Held-out rating on 16-planet maps to verify generalization beyond 26-planet games.",
             "tone": "neutral",
         }
 
+    kl_status = (
+        "healthy"
+        if (last_it and last_it["kl"] <= 0.032)
+        else ("high — braking" if (last_it and last_it["kl"] > 0.045) else "elevated")
+    )
     kpis = [
         {
-            "label": "Best Pure26 Elo",
+            "label": "Best Pure Elo (26p)",
             "value": best_p_str,
             "sub": best_p_sub,
+            "help": "Highest 20-game held-out tournament rating using the raw neural network alone (~2 ms/turn).",
             "tone": "good" if (p_delta is not None and p_delta > 0) else "neutral",
         },
         kpi2,
         {
-            "label": "Total Games",
+            "label": "Total Games Played",
             "value": f"{last_it['total_games']:,}" if last_it else "—",
-            "sub": f"it {last_it['iter']} · {last_it['env_ts']:.0f} env-t/s · {last_it['g_per_m']:.0f} g/m" if last_it else "starting",
+            "sub": f"{last_it['g_per_m']:.0f} games/min · iter {last_it['iter']}" if last_it else "starting",
+            "help": "Cumulative self-play & sparring games trained on so far, plus current games-per-minute throughput.",
             "tone": "neutral",
         },
         {
-            "label": "PPO KL / Val",
+            "label": "Update Stability (KL)",
             "value": f"{last_it['kl']:.4f}" if last_it else "—",
-            "sub": f"val {last_it['val']:.3f} · cl {last_it['clip']:.2f} · lr {last_it['lr']}" if last_it else "—",
+            "sub": f"{kl_status} · value err {last_it['val']:.3f} · lr {last_it['lr']}" if last_it else "—",
+            "help": "Policy shift per update (healthy: 0.015–0.030) and win-predictor error (lower is better).",
             "tone": (
                 "good"
                 if (last_it and last_it["kl"] <= 0.032)
@@ -971,39 +2005,59 @@ def _parse_galcon_gen7(text: str, path: Path, label: str, mtime: float) -> Optio
         },
     ]
 
-    # Health chips
+    # Plain-English health chips (no cryptic wn/wo abbreviations)
     health: List[Dict[str, str]] = []
     diag_blk = next((b for b in reversed(blocks) if b["wn_t20"] is not None or b["wn_t40"] is not None), None)
     if diag_blk and diag_blk["wn_t20"] is not None:
-        t20_lbl = f"t=20 wn {diag_blk['wn_t20']:+.0f}" + (f" / wo {diag_blk['wo_t20']:+.0f}" if diag_blk["wo_t20"] is not None else "")
-        health.append({"label": t20_lbl, "tone": "good" if diag_blk["wn_t20"] >= -10 else "neutral"})
-    if latest_health:
-        oh = latest_health["opening_hole"]
-        health.append({"label": f"t=40 wn {latest_health['wn_t40']:+.0f}", "tone": "warn" if oh else "good"})
+        t20_lbl = f"5s Economy: WaffleNN {diag_blk['wn_t20']:+.0f}" + (f" / WaffleOpt {diag_blk['wo_t20']:+.0f}" if diag_blk["wo_t20"] is not None else "")
         health.append(
             {
-                "label": f"midgame {'passive' if latest_health['midgame_passive'] else 'active'}",
+                "label": t20_lbl,
+                "tone": "good" if diag_blk["wn_t20"] >= -10 else "neutral",
+                "help": "Planet production difference at 5 seconds (tick 20) vs held-out WaffleNN and WaffleOpt.",
+            }
+        )
+    if latest_health:
+        oh = latest_health["opening_hole"]
+        health.append(
+            {
+                "label": f"10s vs WaffleNN: {latest_health['wn_t40']:+.0f}",
+                "tone": "warn" if oh else "good",
+                "help": "Planet production difference at 10 seconds (tick 40) vs held-out WaffleNN. Green = healthy opening; amber = falling behind early.",
+            }
+        )
+        health.append(
+            {
+                "label": f"Midgame: {'Passive' if latest_health['midgame_passive'] else 'Active'}",
                 "tone": "warn" if latest_health["midgame_passive"] else "good",
+                "help": "Checks whether the bot actively redirects fleets and contests midgame planets.",
             }
         )
         if latest_health["s16_dip"]:
-            health.append({"label": "s16_dip", "tone": "warn"})
+            health.append(
+                {
+                    "label": "16-Planet Dip",
+                    "tone": "warn",
+                    "help": "16-planet generalization rating dipped relative to recent blocks.",
+                }
+            )
     if pool_size is not None:
-        health.append({"label": f"PFSP pool={pool_size}", "tone": "neutral"})
+        health.append(
+            {
+                "label": f"Self-Play Pool: {pool_size} bots",
+                "tone": "neutral",
+                "help": "Number of past checkpoints in the prioritized self-play opponent pool.",
+            }
+        )
 
-    # Table: block scorecard when blocks evaluated, else live iterations
+    # Plain-English table (clean 20-game averages, no cryptic abbreviations)
     if eval_blocks:
-        table_cols = ["Block", "Games", "Pure26", "40k / 50k", "Search26", "Std16", "wn t20/40", "Status"]
+        table_cols = ["Block", "Total Games", "Pure Elo (26p)", "Search Elo (26p)", "16-Planet Elo", "Early Prod vs WaffleNN (5s / 10s)", "Status"]
         table_rows = [
             [
                 b["tag"],
                 f"{b['total_games']:,}" if b["total_games"] else "—",
                 f"{b['pure_avg']:.1f}" if b["pure_avg"] is not None else "—",
-                (
-                    f"{b['evals']['pure_26r_40k']:.0f} / {b['evals']['pure_26r_50k']:.0f}"
-                    if ("pure_26r_40k" in b["evals"] and "pure_26r_50k" in b["evals"])
-                    else "—"
-                ),
                 f"{b['search_avg']:.1f}" if b["search_avg"] is not None else "—",
                 f"{b['s16_elo']:.1f}" if b["s16_elo"] is not None else "—",
                 (
@@ -1016,12 +2070,12 @@ def _parse_galcon_gen7(text: str, path: Path, label: str, mtime: float) -> Optio
             for b in reversed(blocks[-15:])
         ]
     else:
-        table_cols = ["Iter", "Games", "env-t/s", "PFSP %", "Anc %", "KL", "Val", "LR"]
+        table_cols = ["Iter", "Total Games", "Games/Min", "Self-Play %", "Bot Spar %", "Shift (KL)", "Value Err", "LR"]
         table_rows = [
             [
                 str(r["iter"]),
                 f"{r['total_games']:,}",
-                f"{r['env_ts']:.0f}",
+                f"{r['g_per_m']:.0f}",
                 f"{r['pfsp_wr']:.1f}%",
                 f"{r['anc_wr']:.1f}%" if r["anc_wr"] is not None else "—",
                 f"{r['kl']:.4f}",
@@ -1072,6 +2126,19 @@ def _parse_galcon_gen7(text: str, path: Path, label: str, mtime: float) -> Optio
         "charts": {"primary": primary_chart, "secondary": secondary},
         "table": {"columns": table_cols, "rows": table_rows},
         "headline": " · ".join(headline_parts) if headline_parts else "running",
+        "_g7_stitch": {
+            "blocks": blocks,
+            "iters": iters,
+            "elapsed_s": elapsed_s or 0.0,
+            "gpu": gpu,
+            "prs": prs,
+            "health": health,
+            "latest_health": latest_health,
+            "pool_size": pool_size,
+            "arch_str": arch_str,
+            "envs_str": envs_str,
+            "session_tag": _g7_session_short_label(path),
+        },
     }
 
 
@@ -3228,6 +4295,10 @@ def _finalize_parsed_run(
 
 def _parse_file_raw(path: Path, label: str, st: os.stat_result) -> List[Tuple[Dict[str, Any], str, str, str]]:
     """Parse one file into raw (parsed_dict, source_label, tail_text, id_suffix) entries (cacheable)."""
+    if "events.out.tfevents." in path.name:
+        p_tb = _parse_tfevents(path, label, st.st_mtime)
+        return [(p_tb, label, "", "")] if p_tb is not None else []
+
     try:
         raw_text = _read_text_bounded(path)
     except OSError:
@@ -3311,6 +4382,7 @@ def collect_runs(
     workspaces: List[str],
     selected_id: Optional[str] = None,
     max_age_days: int = 7,
+    compare_id: Optional[str] = None,
 ) -> Dict[str, Any]:
     """Scan logs and build the /api/runs JSON response payload."""
     now_s = time.time()
@@ -3321,13 +4393,33 @@ def collect_runs(
     for path, label in sources:
         runs.extend(parse_file_multi(path, label, now_s))
 
-    # Prioritize live runs, then first-class parsers ahead of generic/idle task logs, then newest mtime
-    runs.sort(key=lambda r: (0 if r["status"] == "live" else 1, 0 if r["kind"] != "generic_log" else 1, -r["mtime_ms"]))
+    # Synthesize a stitched All-Sessions Gen 7 TensorBoard run whenever 2+ Gen 7 sessions exist
+    g7_sessions = [r for r in runs if r.get("kind") == "galcon_gen7"]
+    stitched_g7 = _stitch_galcon_gen7_runs(g7_sessions, now_s) if len(g7_sessions) >= 2 else None
+    for r in runs:
+        r.pop("_g7_stitch", None)
+    if stitched_g7 is not None:
+        runs.insert(0, stitched_g7)
+
+    # Prioritize live runs, stitched composite ahead of single session when equal status, first-class ahead of generic
+    runs.sort(
+        key=lambda r: (
+            0 if r["status"] == "live" else 1,
+            0 if r["id"] == "galcon_gen7_all_sessions" else 1,
+            0 if r["kind"] != "generic_log" else 1,
+            -r["mtime_ms"],
+        )
+    )
     # Keep all live runs plus up to 50 most recent completed/idle runs so dropdown stays fast
     live_runs = [r for r in runs if r["status"] == "live"]
     other_runs = [r for r in runs if r["status"] != "live"][:50]
     runs = live_runs + other_runs
     active = next((r for r in runs if r["id"] == selected_id), runs[0] if runs else None)
+
+    # Optional comparison run overlay (TensorBoard-style multi-run comparison)
+    compare_run: Optional[Dict[str, Any]] = None
+    if compare_id and compare_id != (active["id"] if active else None):
+        compare_run = next((r for r in runs if r["id"] == compare_id), None)
 
     summary_keys = (
         "id",
@@ -3352,6 +4444,7 @@ def collect_runs(
         "generated_at_ms": int(now_s * 1000),
         "runs": summaries,
         "active": active,
+        "compare": compare_run,
     }
 
 
@@ -3401,17 +4494,17 @@ def serve_standalone(port: int, app_data: Path, default_workspaces: List[str], m
         "/app.js": ("app.js", "application/javascript; charset=utf-8"),
     }
     cache_lock = threading.Lock()
-    cache: Dict[Tuple[Optional[str], Tuple[str, ...], int], Tuple[float, bytes]] = {}
+    cache: Dict[Tuple[Optional[str], Optional[str], Tuple[str, ...], int], Tuple[float, bytes]] = {}
     cache_ttl_s = 0.5
 
-    def get_runs_bytes(run_id: Optional[str], ws: List[str], days: int) -> bytes:
-        key = (run_id, tuple(ws), days)
+    def get_runs_bytes(run_id: Optional[str], compare_id: Optional[str], ws: List[str], days: int) -> bytes:
+        key = (run_id, compare_id, tuple(ws), days)
         now = time.monotonic()
         with cache_lock:
             hit = cache.get(key)
             if hit is not None and (now - hit[0]) < cache_ttl_s:
                 return hit[1]
-        payload = json.dumps(collect_runs(app_data, ws, run_id, days)).encode("utf-8")
+        payload = json.dumps(collect_runs(app_data, ws, run_id, days, compare_id=compare_id)).encode("utf-8")
         with cache_lock:
             if len(cache) > 16:
                 cache.clear()
@@ -3456,12 +4549,13 @@ def serve_standalone(port: int, app_data: Path, default_workspaces: List[str], m
             if parsed.path == "/api/runs":
                 qs = parse_qs(parsed.query)
                 run_id = qs.get("run", [None])[0]
+                compare_id = qs.get("compare", [None])[0]
                 try:
                     days = max(1, min(90, int(qs.get("days", [str(max_age_days)])[0])))
                 except ValueError:
                     days = max_age_days
                 ws = qs.get("workspaces", []) + default_workspaces + _env_workspaces()
-                payload = get_runs_bytes(run_id, ws, days)
+                payload = get_runs_bytes(run_id, compare_id, ws, days)
                 self._send(200, "application/json; charset=utf-8", payload, no_store=True)
                 return
             if parsed.path in files:
